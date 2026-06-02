@@ -1,0 +1,12 @@
+biopython
+beautifulsoup4
+huggingface_hub
+ipython
+numpy
+opencv-python
+owlready2
+pandas
+Pillow
+pyarrow
+requests
+tqdm

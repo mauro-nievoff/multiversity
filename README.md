@@ -1,0 +1,121 @@
+# 🌐 multiversity
+
+**multiversity** is a Python library for creating customized subsets of the [MultiCaRe Dataset](https://github.com/mauro-nievoff/MultiCaRe_Dataset) — an open-source multimodal clinical case dataset with 98,000+ clinical cases and 139,000+ medical images.
+
+[![PyPI version](https://img.shields.io/pypi/v/multiversity)](https://pypi.org/project/multiversity/)
+[![License: CC0](https://img.shields.io/badge/License-CC0-lightgrey)](https://creativecommons.org/publicdomain/zero/1.0/)
+
+---
+
+## 🚀 Installation
+
+```bash
+pip install multiversity
+```
+
+---
+
+## 🗂️ What is MultiCaRe?
+
+The [MultiCaRe Dataset](https://github.com/mauro-nievoff/MultiCaRe_Dataset) is an open-source collection of de-identified clinical cases and medical images built from PubMed Central open-access case reports. It includes:
+
+- **98,000+** clinical cases across multiple medical specialties
+- **139,000+** labeled medical images
+- A hierarchical image taxonomy with **140+ classes**
+- Rich metadata: patient demographics, clinical narratives, image captions, and citations
+
+---
+
+## ✅ Quick Start
+
+### 1. Import and initialize
+
+```python
+from multiversity.multicare_dataset import MedicalDatasetCreator
+
+# Downloads the dataset from Zenodo on first run (5–10 min)
+mdc = MedicalDatasetCreator(directory='medical_datasets')
+```
+
+### 2. Define filters
+
+```python
+filters = [
+    {'field': 'min_age', 'string_list': ['18']},
+    {'field': 'gender', 'string_list': ['Male']},
+    {'field': 'case_strings', 'string_list': ['tumor', 'cancer'], 'operator': 'any'},
+    {'field': 'label', 'string_list': ['mri', 'head']}
+]
+```
+
+### 3. Create your dataset
+
+```python
+mdc.create_dataset(
+    dataset_name='brain_tumor_dataset',
+    filter_list=filters,
+    dataset_type='multimodal'  # Options: 'multimodal', 'text', 'image', 'case_series'
+)
+```
+
+### 4. Explore an example
+
+```python
+mdc.display_example()
+```
+
+---
+
+## 🔧 Filter Fields
+
+| Field | Description | Example |
+|---|---|---|
+| `min_age` | Minimum patient age | `['18']` |
+| `max_age` | Maximum patient age | `['65']` |
+| `gender` | Patient gender | `['Male']`, `['Female']` |
+| `case_strings` | Keywords in the clinical narrative | `['tumor', 'cancer']` |
+| `caption` | Keywords in image captions | `['mass', 'lesion']` |
+| `label` | Image taxonomy labels | `['mri', 'head']` |
+
+Use `'operator': 'any'` to match any keyword, or `'operator': 'all'` (default) to require all.
+
+---
+
+## 📦 Dataset Types
+
+| Type | Description |
+|---|---|
+| `multimodal` | Cases with both text and images |
+| `text` | Cases with clinical narratives only |
+| `image` | Image classification dataset |
+| `case_series` | Groups of related cases |
+
+---
+
+## 📚 Related Resources
+
+- 📁 [MultiCaRe Dataset Repository](https://github.com/mauro-nievoff/MultiCaRe_Dataset)
+- 🗄️ [Dataset on Zenodo](https://doi.org/10.5281/zenodo.10079369)
+- 📄 [Data Article (MDPI Data)](https://doi.org/10.3390/data10080123)
+
+---
+
+## 🤓 How to Cite
+
+If you use this library or the MultiCaRe dataset, please cite:
+
+```bibtex
+Nievas Offidani, M., Roffet, F., González Galtier, M. C., Massiris, M., & Delrieux, C. (2025).
+An Open-Source Clinical Case Dataset for Medical Image Classification and Multimodal AI Applications.
+Data, 10(8), 123. https://doi.org/10.3390/data10080123
+```
+
+---
+
+## 🤝 Contributing
+
+Contributions are welcome! Open an issue or submit a pull request.
+
+If you find this useful, consider giving it a ⭐ — it helps with visibility.
+
+For questions or collaborations, reach out on [LinkedIn](https://www.linkedin.com/in/mauronievasoffidani/).
