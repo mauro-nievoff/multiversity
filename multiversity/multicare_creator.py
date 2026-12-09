@@ -12,6 +12,11 @@ import random
 import pandas as pd
 import numpy as np
 import ast
+import calendar
+import time
+import subprocess
+import sys
+import pyarrow as pa
 import pyarrow.parquet as pq
 import cv2
 try:
@@ -28,6 +33,23 @@ from huggingface_hub import snapshot_download
 from multiversity.multicare_dataset import MedicalDatasetCreator
 from multiversity.multi_labeler import CaptionLabeler
 from multiversity.multiplex_classification import MultiplexDatasetProcessor
+
+
+def _http_get(url, timeout = 60, retries = 3):
+  '''GET with a timeout and retries. After repeated network errors it returns an empty response with status 599, which callers treat as an API error.'''
+  for attempt in range(retries):
+    try:
+      response = requests.get(url, timeout = timeout)
+      if response.status_code < 500 and response.status_code != 429:
+        return response
+    except requests.RequestException:
+      pass
+    time.sleep(2 ** attempt)
+  failed = requests.Response()
+  failed.status_code = 599
+  failed._content = b''
+  failed.url = url
+  return failed
 
   ########### MulticareCreator Class ###########
 
@@ -158,11 +180,12 @@ class MulticareCreator():
 
     '''Method used to filter out case reports that were included in the previous version of the dataset.'''
 
-    filtered_cr_list = []
-    for cr in self.crd.dataset:
-      if cr['article_id'] not in previous_pmcid_list:
-        filtered_cr_list.append(cr)
+    previous_pmcids = set(previous_pmcid_list)
+    filtered_cr_list = [cr for cr in self.crd.dataset if cr['article_id'] not in previous_pmcids]
+    print(f'{len(self.crd.dataset) - len(filtered_cr_list)} downloaded case reports were already in the previous version and were removed; {len(filtered_cr_list)} are new.')
 
+    # Both the in-memory list (used for the parquet files) and the json file (used for captions and images) must be filtered.
+    self.crd.dataset = filtered_cr_list
     with open(os.path.join(self.crd.main_folder, 'case_report_dataset.json'), 'w') as f:
       json.dump(filtered_cr_list, f)
 
@@ -545,8 +568,9 @@ class MulticareCreator():
         self.caption_df[col] = self.caption_df[col].apply(lambda x: ast.literal_eval(x) if ((isinstance(x, str)) and (len(x) > 0) and (x[0] == '[')) else x)
 
     snapshot_download(repo_id='mauro-nievoff/MultiCaReClassifier',local_dir=os.getcwd())
-
-    from pipeline import MultiCaReClassifier
+    in_subprocess = getattr(self, 'classify_in_subprocess', True)
+    if not in_subprocess:
+      from pipeline import MultiCaReClassifier
 
     ml_cols = ['ml_labels_for_supervised_classification', 'image_type', 'image_subtype', 'radiology_region', 'radiology_region_granular', 'radiology_view']
     for col in ml_cols:
@@ -555,31 +579,47 @@ class MulticareCreator():
 
     self.temp_folder = os.path.join(self.main_folder, 'temp_folder')
 
+    batch_size = 500 if in_subprocess else 100
+    attempted = set()  # files sent to the classifier once are not retried, so a failing image cannot loop forever
     while True:
-      input_paths = self.caption_df[self.caption_df['ml_labels_for_supervised_classification'].isna()]['file_path'][:100].tolist()
+      pending = self.caption_df[self.caption_df['ml_labels_for_supervised_classification'].isna() & ~self.caption_df['file'].isin(attempted)]
+      input_paths = pending['file_path'][:batch_size].tolist()
       if len(input_paths) == 0:
         if os.path.exists(self.temp_folder):
           shutil.rmtree(self.temp_folder)
+        unlabeled = self.caption_df['ml_labels_for_supervised_classification'].isna().sum()
+        if unlabeled:
+          print(f'{unlabeled} images could not be classified.')
         break
+      attempted.update(pending['file'][:batch_size])
+      print(f'Classifying {len(input_paths)} images ({len(pending)} left).')
+      if os.path.exists(self.temp_folder):
+        shutil.rmtree(self.temp_folder)
+      os.makedirs(self.temp_folder, exist_ok=True)
+
+      for image_path in input_paths:
+        shutil.copy(image_path, self.temp_folder)
+
+      if in_subprocess:
+        output_json = os.path.join(self.main_folder, 'classifier_batch.json')
+        subprocess.run([sys.executable, '-m', 'multiversity._classify_batch', self.temp_folder, 'MultiCaReClassifier/models', output_json, os.getcwd()], check = True)
+        with open(output_json) as fh:
+          prediction_df = pd.DataFrame(json.load(fh))
+        os.remove(output_json)
       else:
-        if os.path.exists(self.temp_folder):
-          shutil.rmtree(self.temp_folder)
-        os.makedirs(self.temp_folder, exist_ok=True)
-
-        for image_path in input_paths:
-          shutil.copy(image_path, self.temp_folder)
-
         predictions = MultiCaReClassifier(image_folder = self.temp_folder, models_root = 'MultiCaReClassifier/models', add_multiclass_columns = True)
-        predictions.data.rename({'image_path': 'file_path', 'label_list': 'ml_labels_for_supervised_classification'}, axis = 1, inplace = True)
-        predictions.data['file'] = predictions.data['file_path'].apply(lambda x: str(x).split('/')[-1])
-        predictions.data.drop('file_path', axis = 1, inplace = True)
+        prediction_df = predictions.data.rename({'image_path': 'file_path', 'label_list': 'ml_labels_for_supervised_classification'}, axis = 1)
+        prediction_df['file'] = prediction_df['file_path'].apply(lambda x: str(x).split('/')[-1])
+        prediction_df = prediction_df.drop('file_path', axis = 1)
 
-        self.caption_df = pd.merge(self.caption_df, predictions.data, on='file', how='left')
+      prediction_df = prediction_df[[c for c in ['file'] + ml_cols if c in prediction_df.columns]]
+      self.caption_df = pd.merge(self.caption_df, prediction_df, on='file', how='left')
 
-        for col in ml_cols:
+      for col in ml_cols:
+        if col + '_y' in self.caption_df.columns:
           self.caption_df[col] = self.caption_df[col + '_x'].combine_first(self.caption_df[col + '_y'])
           self.caption_df.drop([col + '_x', col + '_y'], axis = 1, inplace = True)
-        self.caption_df.to_csv(os.path.join(self.main_folder, 'captions_and_labels.csv'), index = False)
+      self.caption_df.to_csv(os.path.join(self.main_folder, 'captions_and_labels.csv'), index = False)
 
   def _filter_by_incompatibilities(self, row):
 
@@ -623,13 +663,15 @@ class MulticareCreator():
 
   ########### Dataset Update ###########
 
-  def update_dataset(self, previous_version_directory = '', negative_year_correction = 0):
+  def update_dataset(self, previous_version_directory = '', negative_year_correction = -1, classify_in_subprocess = True):
 
     '''Method used to update the dataset, based on a previous version. If a previous version directory is not provided, the lastest version available on Zenodo will be downloaded and it will be considered to be the previous version.
-    previous_version_directory (str): path to the directory containing the previous version of the dataset. If an empty string is provided (default value), then the previous version is downloaded from Zenodo.
-    negative_year_correction (int): negative numb
-    '''
+    previous_version_directory (str): path to the directory containing the previous version of the dataset (unzipped, with PMC1/ ... PMC9/ image folders). If an empty string is provided (default value), the latest version is downloaded from Zenodo.
+    negative_year_correction (int): number of years to go back from the latest publication year in the previous version (-1 by default). Going back one year catches articles that were added to PMC after the previous update; articles already in the dataset are removed afterwards.
+    classify_in_subprocess (bool): run the image classifier in separate processes, one batch at a time, so that memory is released after each batch (True by default; needed in Colab).
 
+    The output has exactly the same files, columns and folder layout as the previous version: previous rows and images are kept unchanged (same file_id), and only new rows are appended.
+    '''
 
     # Previous data is imported
     if previous_version_directory != '':
@@ -637,11 +679,13 @@ class MulticareCreator():
     else:
       self.previous_version_directory = os.path.join(self.main_folder, 'previous_version_dataset')
 
-    self.mdc = MedicalDatasetCreator(directory = 'MultiCaRe', master_dataset_path = self.previous_version_directory)
+    self.mdc = MedicalDatasetCreator(directory = self.main_folder, master_dataset_path = self.previous_version_directory)
 
-    self.pmcid_list = self.mdc.full_metadata['article_id']
+    self.pmcid_list = list(self.mdc.full_metadata['article_id'])
     self.start_year = str(int(sorted(self.mdc.year_list)[-1]) + negative_year_correction)
     self.end_year = str(int(datetime.now().date().strftime("%Y")) + 1)
+    self.classify_in_subprocess = classify_in_subprocess
+    print(f'Previous version: {len(self.pmcid_list)} articles. Searching PubMed from {self.start_year} to {self.end_year}.')
 
     # The new data is downloaded
     self.download_dataset(start_year = self.start_year, end_year = self.end_year, previous_pmcid_list = self.pmcid_list, remove_temp_files = True)
@@ -649,71 +693,138 @@ class MulticareCreator():
     # Files are updated
     self._update_parquet_files()
 
-    previous_caption_df = pd.read_csv(f'{self.previous_version_directory}/captions_and_labels.csv')
+    previous_caption_df = pd.read_csv(f'{self.previous_version_directory}/captions_and_labels.csv', low_memory = False)
+    new_caption_df = self.caption_df.copy()
+    new_caption_df = new_caption_df[~new_caption_df['file'].isin(set(previous_caption_df['file']))].reset_index(drop = True)
 
-    self.caption_df = pd.concat([previous_caption_df, self.caption_df], ignore_index=True)
-    self.caption_df['new_path'] = self.caption_df['file'].apply(lambda x: os.path.join(f'{self.crd.main_folder}', x[:4], x[:5], x).replace('.jpg', '.webp'))
+    self._prepare_image_folders()
+    print('Copying the images of the previous version.')
+    missing_previous = self._copy_previous_images(previous_caption_df)
+    if missing_previous:
+      raise FileNotFoundError(f'{len(missing_previous)} images of the previous version were not found in {self.previous_version_directory}, e.g. {missing_previous[:3]}. Check that every PMC zip was unzipped there.')
 
-    tqdm.pandas()
+    print('Converting the new images to webp.')
+    new_caption_df, unreadable = self._convert_new_images(new_caption_df)
+    if unreadable:
+      print(f'{len(unreadable)} new images could not be read and were left out, e.g. {unreadable[:3]}')
 
-    self.caption_df.progress_apply(lambda x: self._update_images(x), axis = 1)
+    # New rows get the next file ids; previous rows keep theirs
+    previous_ids = previous_caption_df['file_id'].str.replace('file_', '', regex = False).astype(int)
+    next_id = int(previous_ids.max()) + 1 if len(previous_ids) else 0
+    new_caption_df['file_id'] = [f'file_{i:07d}' for i in range(next_id, next_id + len(new_caption_df))]
 
-    self.caption_df.drop('file_path', axis = 1, inplace = True)
-    self.caption_df.rename({'new_path': 'file_path'}, axis = 1, inplace = True)
-    if self.caption_df.columns[-1] == 'file_path':
-      self.caption_df = self.caption_df[list(self.caption_df.columns[:2]) + ['file_path'] + list(self.caption_df.columns[2:-1])]
+    # The output keeps exactly the columns (and column order) of the previous version
+    missing_columns = [c for c in previous_caption_df.columns if c not in new_caption_df.columns]
+    if missing_columns:
+      raise ValueError(f'The new captions are missing these columns of the previous version: {missing_columns}')
+    dropped_columns = [c for c in new_caption_df.columns if c not in previous_caption_df.columns]
+    if dropped_columns:
+      print(f'Columns not present in the previous version were left out: {dropped_columns}')
+    new_caption_df = new_caption_df[list(previous_caption_df.columns)]
+    for col in previous_caption_df.columns:  # keep integer columns as integers (otherwise every row is written as e.g. 105470.0)
+      if pd.api.types.is_integer_dtype(previous_caption_df[col]) and new_caption_df[col].notna().all():
+        new_caption_df[col] = new_caption_df[col].astype(previous_caption_df[col].dtype)
+    for col in ['case_substring', 'ml_labels_for_supervised_classification', 'gt_labels_for_semisupervised_classification']:
+      if col in new_caption_df.columns:
+        new_caption_df[col] = new_caption_df[col].apply(self._list_to_string)
 
     # The final file is exported
-    self.caption_df['file_id'] = self.caption_df.reset_index()['index'].apply(lambda x: f"file_{('0000000' + str(x))[-7:]}")
-    self.caption_df['file'] = self.caption_df['file'].str.replace('.jpg', '.webp')
+    self.caption_df = pd.concat([previous_caption_df, new_caption_df], ignore_index = True)
     self.caption_df.to_csv(f'{self.main_folder}/captions_and_labels.csv', index = False)
+    if os.path.exists(f'{self.previous_version_directory}/data_dictionary.csv'):
+      shutil.copy2(f'{self.previous_version_directory}/data_dictionary.csv', f'{self.main_folder}/data_dictionary.csv')
+    print(f'Update finished: {len(previous_caption_df)} previous images + {len(new_caption_df)} new images = {len(self.caption_df)}.')
 
   ### Auxiliary Methods
 
   def _update_parquet_files(self):
 
-    '''Method used to merge the previous data with the new data and create the corresponding parquet files.'''
+    '''Method used to merge the previous data with the new data and create the corresponding parquet files, keeping the schema of the previous version.'''
 
     for file_name in ['abstracts', 'metadata', 'case_images', 'cases']:
-      v1_file = pq.read_table(f"{self.previous_version_directory}/{file_name}.parquet").to_pydict()
+      previous_table = pq.read_table(f"{self.previous_version_directory}/{file_name}.parquet")
+      schema = previous_table.schema.remove_metadata()
+      v1_file = previous_table.to_pydict()
       update_file = pq.read_table(f"{self.main_folder}/{file_name}.parquet").to_pydict()
-      v2_file = self._merge_dicts(v1_file, update_file)
-      self._save_parquet(v2_file, file_name = file_name, folder = self.main_folder)
-
-  def _merge_dicts(self, previous_dict, dict_update):
-
-    '''Method used to merge dicts.'''
-
-    merged_dict = {key: previous_dict.get(key, []) + dict_update.get(key, []) for key in previous_dict.keys() | dict_update.keys()}
-    return merged_dict
-
-  def _save_parquet(self, dct, file_name, folder):
-
-    '''Method used to save a dict as a parquet file.'''
-
-    df = pd.DataFrame(dct)
-    parquet_file = f"{folder}/{file_name}.parquet"
-    df.to_parquet(parquet_file, engine='pyarrow')
-
-  def _update_images(self, row):
-
-    '''Method used to update the images.'''
-
-    subfolders = ['PMC' + str(n) for n in range(1, 100)]
-
-    for folder in subfolders:
-        parent_folder = folder[:4] if int(folder[3:]) >= 10 else ''
-        folder_path = os.path.join(self.crd.main_folder, parent_folder, folder)
-        os.makedirs(folder_path, exist_ok=True)
-
-    if not os.path.exists(row['new_path']):
+      previous_ids = set(v1_file['article_id'])
+      keep = [i for i, a in enumerate(update_file['article_id']) if a not in previous_ids]  # safety net against duplicated articles
+      merged = {key: v1_file[key] + [update_file[key][i] if key in update_file else None for i in keep] for key in schema.names}
       try:
-        old_path = row['file_path']
-        with Image.open(old_path) as img:
-          img.save(row['new_path'], 'webp')
-      except UnidentifiedImageError:
-        blank_image = Image.new('RGB', (1, 1), color=(255, 255, 255))  #  If there is an image error for some reason (very infrequent), a white image is saved instead.
-        blank_image.save(row['new_path'], 'webp')
+        table = pa.Table.from_pydict(merged, schema = schema)
+      except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+        raise ValueError(f'The new rows of {file_name}.parquet do not fit the schema of the previous version: {e}')
+      pq.write_table(table, f"{self.main_folder}/{file_name}.parquet")
+      print(f'{file_name}.parquet: {len(v1_file["article_id"])} previous + {len(keep)} new articles.')
+
+  def _prepare_image_folders(self):
+
+    '''Method used to create the PMC1/PMC10 ... PMC9/PMC99 image folders once.'''
+
+    for i in range(10, 100):
+      os.makedirs(os.path.join(self.main_folder, f'PMC{str(i)[0]}', f'PMC{i}'), exist_ok = True)
+
+  def _image_path(self, root, file_name):
+    return os.path.join(root, file_name[:4], file_name[:5], file_name)
+
+  def _copy_previous_images(self, previous_caption_df):
+
+    '''Method used to copy the images of the previous version unchanged (no re-encoding). Returns the files that were not found.'''
+
+    missing = []
+    for file_name in tqdm(previous_caption_df['file']):
+      target = self._image_path(self.main_folder, file_name)
+      if os.path.exists(target):
+        continue
+      source = self._image_path(self.previous_version_directory, file_name)
+      if os.path.exists(source):
+        shutil.copy2(source, target)
+      else:
+        missing.append(file_name)
+    return missing
+
+  def _convert_new_images(self, new_caption_df):
+
+    '''Method used to convert the new images to webp, update their file names and sizes, and leave out the ones that cannot be read.'''
+
+    new_caption_df = new_caption_df.copy()
+    keep, new_names, new_sizes, unreadable = [], [], [], []
+    for file_name in tqdm(new_caption_df['file']):
+      webp_name = os.path.splitext(file_name)[0] + '.webp'
+      source = self._image_path(self.main_folder, file_name)
+      target = self._image_path(self.main_folder, webp_name)
+      try:
+        if not os.path.exists(target):
+          with Image.open(source) as img:
+            img.save(target, 'webp')
+        if source != target and os.path.exists(source):
+          os.remove(source)
+        keep.append(True)
+        new_names.append(webp_name)
+        new_sizes.append(os.path.getsize(target))
+      except (UnidentifiedImageError, FileNotFoundError, OSError):
+        unreadable.append(file_name)
+        for leftover in (source, target):  # so the file does not end up in the release zips
+          if os.path.exists(leftover):
+            os.remove(leftover)
+        keep.append(False)
+        new_names.append(webp_name)
+        new_sizes.append(None)
+    new_caption_df['file'] = new_names
+    new_caption_df['file_size'] = new_sizes
+    return new_caption_df[keep].reset_index(drop = True), unreadable
+
+  @staticmethod
+  def _list_to_string(value):
+
+    '''Method used to write list columns the same way as the previous version (e.g. "['a', 'b']"), with plain strings instead of numpy strings.'''
+
+    if isinstance(value, str):
+      return value
+    if isinstance(value, (list, tuple, np.ndarray)):
+      return str([str(v) for v in value])
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+      return '[]'
+    return str(value)
 
   ########### CaseReportDownloader Class ###########
 
@@ -973,31 +1084,27 @@ class CaseReportDownloader():
     The full temporal range is first divided into years. If that year contains more than 10k articles, then it is divided into months. Those months are also eventually divided into days.
     Days cannot be split, so if a day contains more than 10k resuts, all the results after the 10kth are lost. This happens in a few dates (January 1st only in specific years).'''
 
-    # dict used to map months to their lenghts.
-    mon_len_dic = {'01': '31', '02': '28', '03': '31', '04': '30',
-                  '05': '31', '06': '30', '07': '31', '08': '31',
-                  '09': '30', '10': '31', '11': '30', '12': '31'}
-
     pmid_list = []
     api_limitation_string = ''
 
     for year in tqdm(range(int(self.start_year), int(self.end_year)+1)):
-      date_string = str(year)
-      if self._get_result_amount(self.search_string, year) < 9999:
-        pmid_list += self._get_pmid_list(self.search_string, date_string)
+      year_string = str(year)
+      year_amount = self._get_result_amount(self.search_string, year)
+      print(f'{year}: {year_amount} PubMed results')
+      if year_amount < 9999:
+        pmid_list += self._get_pmid_list(self.search_string, year_string)
       else:
-        for month in range(12):
-          month = ('0'+str(month+1))[-2:]
-          date_string = date_string + '/' + month
+        for month in range(1, 13):
+          month = f'{month:02d}'
+          month_string = f'{year_string}/{month}'  # built fresh for every month
           if self._get_result_amount(self.search_string, year, month) < 9999:
-            pmid_list += self._get_pmid_list(self.search_string, date_string)
+            pmid_list += self._get_pmid_list(self.search_string, month_string)
           else:
-            mon_len = mon_len_dic[month]
-            for day in range(int(mon_len)):
-              day = ('0'+str(day+1))[-2:]
-              date_string = date_string+'/'+day
+            for day in range(1, calendar.monthrange(year, int(month))[1] + 1):
+              day = f'{day:02d}'
+              day_string = f'{month_string}/{day}'  # built fresh for every day
               result_amount = self._get_result_amount(self.search_string, year, month, day)
-              pmid_list += self._get_pmid_list(self.search_string, date_string)
+              pmid_list += self._get_pmid_list(self.search_string, day_string)
               if result_amount > 9999:
                 if api_limitation_string:
                   api_limitation_string += ", "
@@ -1055,7 +1162,7 @@ class CaseReportDownloader():
 
     article = id_dict['pmcid']
     url = f"https://pubmed.ncbi.nlm.nih.gov/?term={article}&format=abstract&size=10"
-    response = requests.get(url)
+    response = _http_get(url)
     article_soup = BeautifulSoup(response.content, 'html.parser')
     article_dict = {}
     article_dict['title'] = article_soup.find("h1", class_="heading-title").text.replace('\n', '').strip()
@@ -1121,7 +1228,7 @@ class CaseReportDownloader():
     '''Method used to get the text from the article content given an article id.'''
 
     url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_xml/{article_id}/ascii"
-    r = requests.get(url)
+    r = _http_get(url)
     if str(r) != '<Response [200]>':
       pass
     else:
@@ -1345,7 +1452,7 @@ class CaseReportDownloader():
       else:
         age_string = ''
     if re.search(r'(age|year| yo |yr)', age_string):
-      age_match = re.search('\d+', age_string)
+      age_match = re.search(r'\d+', age_string)
       if age_match:
         age = int(age_match.group())
       else:
@@ -1429,8 +1536,8 @@ class CaseReportDownloader():
         for case_ in article_dict['cases']:
           case_captions = []
           for c in article_dict['captions']:
-            if re.search('\d+', c['tag']):
-              fig_order = int(re.search('\d+', c['tag']).group())
+            if re.search(r'\d+', c['tag']):
+              fig_order = int(re.search(r'\d+', c['tag']).group())
               c['caption_order'] = fig_order
               if fig_order in case_['figs_in_text']:
                 case_captions.append(c)
@@ -2285,7 +2392,7 @@ class ImagePreprocessor():
     for img in tqdm(image_data):
       pmcid = img['pmcid']
       url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/supplementaryFiles?includeInlineImage=true"
-      r = requests.get(url)
+      r = _http_get(url)
       file_folder = 'supplementary_files'
       if str(r) != "<Response [200]>": # In case there is any API error.
         for file_ in img['image_dicts']:

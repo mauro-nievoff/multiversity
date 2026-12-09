@@ -10,6 +10,8 @@ from IPython.display import Image, Markdown, display
 from PIL import Image as PILImage
 import io
 
+from multiversity.zenodo import download_record, latest_record_id
+
 class MedicalDatasetCreator():
 
   def __init__(self, directory = 'MultiCaRe', master_dataset_path = '', version_id = '10079369'):
@@ -32,16 +34,15 @@ class MedicalDatasetCreator():
       if not os.path.exists(folder):
         os.makedirs(folder)
         
-    if version_id == '10079369':
-      self.version_id = json.loads(requests.get(f"https://zenodo.org/api/records/10079369").content)['id']
-    elif version_id == '10079370':
-      raise Exception("For version 1 (version id 10079369), use the multicare_v1 module from multiversity.")
-    else:
-      self.version_id = version_id
+    if version_id == '10079370':
+      raise Exception("For version 1 (version id 10079370), use the multicare_v1 module from multiversity.")
+    self.version_id = version_id
 
-    ### The MultiCaRe Dataset is downloaded and unpacked
+    ### The MultiCaRe Dataset is downloaded and unpacked (Zenodo is only contacted when the folder is empty)
     if os.listdir(self.whole_dataset_path) == []:
-      print('Downloading the MultiCaRe Dataset from Zenodo. This may take approximately 5 minutes.')
+      if self.version_id == '10079369':
+        self.version_id = latest_record_id('10079369')
+      print('Downloading the MultiCaRe Dataset from Zenodo. This may take approximately 5 to 10 minutes.')
       self._download_dataset()
     else:
       print('The MultiCaRe Dataset is already downloaded.')
@@ -76,24 +77,9 @@ class MedicalDatasetCreator():
 
   def _download_dataset(self):
 
-    '''Method used to download and unzip the MultiCaRe Dataset from Zenodo. For version 1, use the multicare_v1 module from multiversity.'''
+    '''Method used to download and unzip the MultiCaRe Dataset from Zenodo, file by file with MD5 checks. For version 1, use the multicare_v1 module from multiversity.'''
 
-    response = requests.get(f"https://zenodo.org/api/records/{self.version_id}/files-archive", stream=True)
-
-    if response.status_code == 200:
-      # Open the local file for writing in binary mode
-      with open("multicare.zip", 'wb') as file:
-        # Iterate over the content of the response and write to the file
-        for chunk in response.iter_content(chunk_size=128):
-          file.write(chunk)
-    else:
-      print(f"Failed to download file. Status code: {response.status_code}")
-
-    shutil.unpack_archive('multicare.zip', self.whole_dataset_path)
-    os.remove('multicare.zip')
-    for i in range(9):
-      shutil.unpack_archive(f'{self.whole_dataset_path}/PMC{i+1}.zip', self.whole_dataset_path)
-      os.remove(f'{self.whole_dataset_path}/PMC{i+1}.zip')
+    download_record(self.version_id, self.whole_dataset_path)
 
   ### create_dataset method
 
