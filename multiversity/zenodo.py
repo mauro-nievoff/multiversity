@@ -96,3 +96,60 @@ def download_record(record_id, folder, unpack_zips=True):
         shutil.unpack_archive(path, folder)
         os.remove(path)
   return [f["key"] for f in files]
+
+
+# ---------- Creating a new version (for maintainers) ----------
+
+def _check(response, step):
+  if not 200 <= response.status_code < 300:
+    raise ZenodoDownloadError(f"{step} failed: HTTP {response.status_code} {response.text[:500]}")
+  return response
+
+
+def create_new_version_draft(token, record_id, upload_dir, files_to_replace, version, publication_date, description=None):
+  """Create a draft of a new version of a published record, without publishing it.
+
+  The draft starts with the files of record_id (imported, not re-uploaded); the files named in
+  files_to_replace are deleted from it and uploaded again from upload_dir, and their MD5 is checked.
+  The version and publication date (and optionally the description) are updated.
+  Returns the draft's web address, where it can be reviewed and published by hand.
+  token needs the deposit:write and deposit:actions scopes.
+  """
+  session = requests.Session()
+  session.headers.update({"Authorization": f"Bearer {token}", "Accept": "application/json"})
+
+  draft = _check(session.post(f"{ZENODO_API}/{record_id}/versions", timeout=120), "Creating the new version").json()
+  draft_id = draft["id"]
+  draft_api = f"{ZENODO_API}/{draft_id}/draft"
+  print(f"Draft {draft_id} created.")
+
+  imported = _check(session.post(f"{draft_api}/actions/files-import", timeout=600), "Importing the previous files").json()
+  existing = {entry["key"] for entry in imported.get("entries", [])}
+  print(f"Imported {len(existing)} files from version {record_id}.")
+
+  for key in files_to_replace:
+    if key in existing:
+      _check(session.delete(f"{draft_api}/files/{quote(key)}", timeout=120), f"Deleting {key}")
+  _check(session.post(f"{draft_api}/files", json=[{"key": key} for key in files_to_replace], timeout=120), "Registering the new files")
+  for key in files_to_replace:
+    path = os.path.join(upload_dir, key)
+    print(f"Uploading {key} ({os.path.getsize(path) / 1e6:.1f} MB)...")
+    with open(path, "rb") as fh:
+      _check(session.put(f"{draft_api}/files/{quote(key)}/content", data=fh, headers={"Content-Type": "application/octet-stream"}, timeout=3600), f"Uploading {key}")
+    committed = _check(session.post(f"{draft_api}/files/{quote(key)}/commit", timeout=600), f"Finishing {key}").json()
+    remote_md5 = str(committed.get("checksum", "")).replace("md5:", "")
+    if remote_md5 and remote_md5 != md5sum(path):
+      raise ZenodoDownloadError(f"{key}: Zenodo's checksum {remote_md5} does not match the local file.")
+
+  record = _check(session.get(draft_api, timeout=120), "Reading the draft").json()
+  metadata = record["metadata"]
+  metadata["version"] = version
+  metadata["publication_date"] = publication_date
+  if description:
+    metadata["description"] = description
+  body = {key: record[key] for key in ("access", "files", "pids", "custom_fields") if key in record}
+  body["metadata"] = metadata
+  _check(session.put(draft_api, json=body, timeout=120), "Updating the version and date")
+  url = f"https://zenodo.org/uploads/{draft_id}"
+  print(f"Draft ready, not published: {url}")
+  return url

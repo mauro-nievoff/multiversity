@@ -87,3 +87,57 @@ def test_dataset_creator_uses_per_file_download(tmp_path):
   with mock.patch('multiversity.multicare_dataset.download_record') as dl:
     mdc._download_dataset()
   dl.assert_called_once_with('20416562', str(tmp_path))
+
+
+def test_new_version_draft_replaces_only_named_files(tmp_path):
+  (tmp_path / 'PMC1.zip').write_bytes(PMC1)
+  (tmp_path / 'captions_and_labels.csv').write_bytes(CSV)
+  calls = []
+
+  class R:
+    def __init__(self, status, payload=None):
+      self.status_code, self._payload, self.text = status, payload or {}, ''
+    def json(self):
+      return self._payload
+
+  def handler(method):
+    def _call(url, **kw):
+      calls.append((method, url.replace(zen.ZENODO_API, ''), kw.get('json')))
+      if method == 'post' and url.endswith('/20416562/versions'):
+        return R(201, {'id': 999})
+      if url.endswith('/actions/files-import'):
+        return R(201, {'entries': [{'key': k} for k in ['PMC1.zip', 'PMC2.zip', 'captions_and_labels.csv']]})
+      if url.endswith('/commit'):
+        key = url.split('/files/')[1].split('/')[0]
+        return R(200, {'checksum': 'md5:' + hashlib.md5((tmp_path / key).read_bytes()).hexdigest()})
+      if method == 'get':
+        return R(200, {'metadata': {'title': 'MultiCaRe', 'version': '3.0.1'}, 'access': {'record': 'public'}, 'files': {'enabled': True}})
+      return R(204 if method == 'delete' else 200)
+    return _call
+
+  session = mock.Mock()
+  session.headers = {}
+  for m in ['post', 'put', 'get', 'delete']:
+    setattr(session, m, handler(m))
+  with mock.patch.object(zen.requests, 'Session', return_value=session):
+    url = zen.create_new_version_draft('TOKEN', '20416562', str(tmp_path), ['PMC1.zip', 'captions_and_labels.csv'], '3.1', '2026-12-14')
+
+  assert url == 'https://zenodo.org/uploads/999'
+  assert session.headers['Authorization'] == 'Bearer TOKEN'
+  deleted = [u for m, u, _ in calls if m == 'delete']
+  assert deleted == ['/999/draft/files/PMC1.zip', '/999/draft/files/captions_and_labels.csv']
+  assert not any('PMC2.zip' in u for m, u, _ in calls if m != 'post' or 'files-import' not in u)
+  final_put = [j for m, u, j in calls if m == 'put' and u == '/999/draft'][0]
+  assert final_put['metadata']['version'] == '3.1' and final_put['metadata']['publication_date'] == '2026-12-14'
+  assert not any(u.endswith('/actions/publish') for _, u, _ in calls)
+
+
+def test_checksum_mismatch_after_upload_raises(tmp_path):
+  (tmp_path / 'captions_and_labels.csv').write_bytes(CSV)
+  session = mock.Mock(headers={})
+  ok = lambda payload=None, status=200: mock.Mock(status_code=status, json=lambda: payload or {}, text='')
+  session.post.side_effect = lambda url, **kw: ok({'id': 1}, 201) if url.endswith('/versions') else ok({'entries': []}, 201) if 'files-import' in url else ok({'checksum': 'md5:0000'}) if url.endswith('/commit') else ok(status=201)
+  session.put.return_value = ok()
+  with mock.patch.object(zen.requests, 'Session', return_value=session):
+    with pytest.raises(zen.ZenodoDownloadError, match='does not match'):
+      zen.create_new_version_draft('T', '5', str(tmp_path), ['captions_and_labels.csv'], '3.1', '2026-12-14')

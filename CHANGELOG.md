@@ -12,5 +12,12 @@
 - Web requests in the case report downloader have timeouts and retries.
 - Invalid escape sequences in regular expressions.
 
+### Added
+- `multiversity.release_check`: `validate` compares a new version with the previous one (files, parquet schemas, duplicate articles, stable file ids, the 17 caption columns, label lists, images on disk in `PMCn/PMCnm/`, licenses) and writes the counts of articles, patients and images; `package` builds `PMC1.zip` ... `PMC9.zip` with the same layout as the published zips, plus `MD5SUMS.txt`.
+- `multiversity.zenodo.create_new_version_draft`: creates an unpublished draft of a new Zenodo version, importing the previous files and replacing only the changed ones.
+- `notebooks/update_multicare_dataset.ipynb`: the whole update in Colab, with progress backed up to Drive.
+- Tests and a GitHub Actions workflow that runs them.
+
 ### Changed
+- `MedicalDatasetCreator` only contacts Zenodo when the dataset folder is empty, so it works offline with a local copy.
 - `update_dataset(negative_year_correction=-1)` by default: the search starts one year before the newest article in the previous version, to catch articles added to PMC after the last update. Articles already in the dataset are removed.

@@ -92,6 +92,10 @@ Use `'operator': 'any'` to match any keyword, or `'operator': 'all'` (default) t
 
 ---
 
+## 🔄 Updating the Dataset (maintainers)
+
+New versions are built with [`notebooks/update_multicare_dataset.ipynb`](notebooks/update_multicare_dataset.ipynb) in Colab. It downloads the new case reports, merges them with the previous version, checks the result against it (`python -m multiversity.release_check validate`), packages the files and creates an unpublished Zenodo draft. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+
 ## 📚 Related Resources
 
 - 📁 [MultiCaRe Dataset Repository](https://github.com/mauro-nievoff/MultiCaRe_Dataset)
