@@ -64,24 +64,10 @@ class MedicalDatasetCreator():
 
   def _download_dataset(self):
 
-    '''Method used to download and unzip the MultiCaRe Dataset from Zenodo.'''
+    '''Method used to download and unzip the MultiCaRe Dataset (version 1) from Zenodo, file by file with MD5 checks.'''
 
-    response = requests.get("https://zenodo.org/api/records/10079370/files-archive", stream=True)
-
-    if response.status_code == 200:
-      # Open the local file for writing in binary mode
-      with open("multicare.zip", 'wb') as file:
-        # Iterate over the content of the response and write to the file
-        for chunk in response.iter_content(chunk_size=128):
-          file.write(chunk)
-    else:
-      print(f"Failed to download file. Status code: {response.status_code}")
-
-    shutil.unpack_archive('multicare.zip', self.whole_dataset_path)
-    os.remove('multicare.zip')
-    for i in range(9):
-      shutil.unpack_archive(f'{self.whole_dataset_path}/PMC{i+1}.zip', self.whole_dataset_path)
-      os.remove(f'{self.whole_dataset_path}/PMC{i+1}.zip')
+    from multiversity.zenodo import download_record
+    download_record('10079370', self.whole_dataset_path)
 
   def create_dataset(self, dataset_name, filter_list, dataset_type = 'multimodal'):
 

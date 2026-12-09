@@ -727,12 +727,12 @@ class MultiplexDatasetProcessor():
     '''Given the class_path from an exclusion class, this method returns a dictionary to use such class as a default value.'''
 
     dct = {}
-    dct['exclusion_class'] = re.split('~|:|\.', class_path)[-1]
+    dct['exclusion_class'] = re.split(r'~|:|\.', class_path)[-1]
     dct['column_name'] = class_path[:-(len(dct['exclusion_class'])+1)]
     auxiliary_string = dct['column_name'].replace(':','.')
     if '.' in auxiliary_string:
       dct['conditioning_column'] = dct['column_name'][:auxiliary_string.rindex('.')]
-      dct['conditioning_class'] = re.split('~|:|\.', dct['column_name'][len(dct['conditioning_column'])+1:])[0]
+      dct['conditioning_class'] = re.split(r'~|:|\.', dct['column_name'][len(dct['conditioning_column'])+1:])[0]
     else:
       dct['conditioning_column'] = ''
       dct['conditioning_class'] = ''
