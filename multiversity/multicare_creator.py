@@ -17,6 +17,7 @@ import time
 import subprocess
 import sys
 import pyarrow as pa
+from multiversity import _pubmed
 import pyarrow.parquet as pq
 import cv2
 try:
@@ -869,10 +870,9 @@ class CaseReportDownloader():
       self.partial_data_folders = []
       for s in range(self.data_split):
         split_path = f"{self.main_folder}/data_splits/split_{s+1}_of_{self.data_split}"
-        if not os.path.exists(split_path):
-          os.makedirs(split_path)
-          os.makedirs(f"{split_path}/dataset_jsons")
-          os.makedirs(f"{split_path}/other_jsons")
+        # exist_ok: a split folder restored from a backup can come back without its (empty) subfolders
+        os.makedirs(f"{split_path}/dataset_jsons", exist_ok=True)
+        os.makedirs(f"{split_path}/other_jsons", exist_ok=True)
         self.partial_data_folders.append(split_path)
     else:
       raise TypeError("data_split must be a positive integer.")
@@ -1144,12 +1144,15 @@ class CaseReportDownloader():
   def _get_id_mapping(self, pmid):
 
     '''Method used to get the PMCID of an article given its PMID (PMC's API requires PMCIDs instead of PMIDs).
-    It was decided to get PMIDs and then map them to the corresponding PMCIDs instead of searching for the PMCIDs using PMC's API because the search engine from PubMed is more suitable for the task than the one from PMC.'''
+    It was decided to get PMIDs and then map them to the corresponding PMCIDs instead of searching for the PMCIDs using PMC's API because the search engine from PubMed is more suitable for the task than the one from PMC.
+    The PubMed record is kept, so that the article metadata is read from it without another request.'''
 
+    self._pubmed_article = None
     try:
       pmid_handle = Entrez.efetch(db="pubmed", id=pmid, rettype="xml")
       pmid_record = Entrez.read(pmid_handle)
-      mapping = {e.attributes['IdType'].replace('pubmed', 'pmid').replace('pmc', 'pmcid'): str(e) for e in pmid_record['PubmedArticle'][0]['PubmedData']['ArticleIdList']}
+      self._pubmed_article = pmid_record['PubmedArticle'][0]
+      mapping = {e.attributes['IdType'].replace('pubmed', 'pmid').replace('pmc', 'pmcid'): str(e) for e in self._pubmed_article['PubmedData']['ArticleIdList']}
       return mapping
     except:
       return {"pmid": pmid, "comment": 'Mapping error.'}
@@ -1158,68 +1161,14 @@ class CaseReportDownloader():
 
   def _get_article_metadata(self, id_dict):
 
-    '''Method used to get the article metadata, including all the data points for citation.'''
+    '''Method used to get the article metadata, including all the data points for citation.
+    It is read from the PubMed record returned by E-utilities: the PubMed website now answers automated requests with a bot check.'''
 
-    article = id_dict['pmcid']
-    url = f"https://pubmed.ncbi.nlm.nih.gov/?term={article}&format=abstract&size=10"
-    response = _http_get(url)
-    article_soup = BeautifulSoup(response.content, 'html.parser')
-    article_dict = {}
-    article_dict['title'] = article_soup.find("h1", class_="heading-title").text.replace('\n', '').strip()
-    article_dict['authors'] = self._get_authors(article_soup)
-    article_dict['journal'] = article_soup.find("div", class_="journal-actions dropdown-block").text.split("\n")[1].strip()
-    article_dict['journal_detail'] = article_soup.find("span", class_="cit").text
-    article_dict['year'] = article_dict['journal_detail'][:4]
-    article_dict['doi'] = id_dict.get('doi')
-    article_dict['pmid'] = id_dict.get('pmid')
-    article_dict['pmcid'] = id_dict.get('pmcid')
-    mesh_term_dict = self._get_mesh_terms(article_soup)
-    article_dict['mesh_terms'] = mesh_term_dict['mesh_terms']
-    article_dict['major_mesh_terms'] = mesh_term_dict['major_mesh_terms']
-    try:
-      article_dict['keywords'] = self._get_keywords(article_soup)
-    except:
-      article_dict['keywords'] = None
-    try:
-      article_dict['abstract'] = re.sub(' +', ' ', article_soup.find('div', class_="abstract-content selected").text.replace(' \n ', '').replace('\n\n\n', '').strip()).replace('\n ', '\n')
-    except:
-      article_dict['abstract'] = None
-    article_dict['link'] = article_soup.find('meta', {'name': 'citation_abstract_html_url'})['content']
-    return article_dict
-
-  def _get_authors(self, article_soup):
-
-    '''Method used to get the authors from the article metadata.'''
-
-    names = []
-    divs = article_soup.find_all('div', {'class': 'authors-list'})
-    for div in divs:
-      name_list = div.find_all('a', {'class': 'full-name'})
-      for name in name_list:
-        names.append(name.text)
-    return self._get_unique_in_order(names)
-
-  def _get_mesh_terms(self, article_soup):
-
-    '''Method used to get the mesh terms from the article metadata.'''
-
-    mesh_dict = {}
-    mesh_dict['major_mesh_terms'] = [term.text.replace('\n', '').strip().replace('*', '') for term in article_soup.find_all('button', class_='keyword-actions-trigger trigger keyword-link major')]
-    mesh_dict['minor_mesh_terms'] = [term.text.replace('\n', '').strip() for term in article_soup.find_all('button', class_='keyword-actions-trigger trigger keyword-link')]
-    mesh_dict['mesh_terms'] = mesh_dict['major_mesh_terms'] + mesh_dict['minor_mesh_terms']
-    return mesh_dict
-
-  def _get_keywords(self, article_soup):
-
-    '''Method used to get the keywords from the article metadata.'''
-
-    tags = article_soup.find_all('p')
-    keywords = None
-    for tag in tags:
-      strong_tag = tag.find('strong', {'class': 'sub-title'})
-      if strong_tag and strong_tag.text.strip() == 'Keywords:':
-        keywords = [kw.strip().lower() for kw in tag.text.split(':')[1].replace('\n', '').replace('.', '').split(';')]
-    return keywords
+    article = getattr(self, '_pubmed_article', None)
+    if article is None or str(article['MedlineCitation']['PMID']) != str(id_dict.get('pmid')):
+      handle = Entrez.efetch(db="pubmed", id=id_dict['pmid'], rettype="xml")
+      article = Entrez.read(handle)['PubmedArticle'][0]
+    return _pubmed.article_metadata(article, id_dict)
 
   ### Methods used to Get the Case Reports
 
