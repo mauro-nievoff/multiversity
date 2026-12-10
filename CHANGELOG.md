@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.1
+
+### Fixed
+- **Article metadata.** The PubMed website now answers automated requests with a bot check, so scraping the abstract page failed for every article and almost every download ended as an error. The metadata (title, authors, journal, citation detail, year, MeSH terms, keywords, abstract, link) is now built from the E-utilities PubMed record that is already fetched to look up the PMC ID, in the same format (`multiversity/_pubmed.py`). This also saves one request per article.
+- **Resuming from a restored backup.** A data split folder restored without its empty `dataset_jsons`/`other_jsons` subfolders crashed the download; they are now always created.
+
+### Changed
+- Update notebook: the previous version's images are prepared in the background (system `unzip`), so a restart takes about a minute instead of 15-25; the year correction is a setting.
+
+### Known issue
+- The BioC API for PMC, used for the full text, has not received articles added to PMC since about late August 2026 (around PMC13.45M), when PMC removed its legacy FTP files. Those articles end as errors until the full text is taken from another PMC service (OAI-PMH or E-utilities).
+
 ## 2.1.0
 
 ### Fixed
