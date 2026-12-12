@@ -15,6 +15,7 @@ import ast
 import calendar
 import time
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import pyarrow as pa
 from multiversity import _pubmed
@@ -51,6 +52,38 @@ def _http_get(url, timeout = 60, retries = 3):
   failed._content = b''
   failed.url = url
   return failed
+
+PMC_CLOUD_URL = 'https://pmc-oa-opendata.s3.amazonaws.com'
+_IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.bmp')
+
+def _list_pmc_cloud(pmcid):
+  '''Keys of every version of an article in the PMC Cloud Service bucket, newest version first. None if the bucket could not be listed.'''
+  r = _http_get(f"{PMC_CLOUD_URL}/?list-type=2&prefix={pmcid}.", timeout = 30)
+  if r.status_code != 200:
+    return None
+  keys = re.findall(r'<Key>([^<]+)</Key>', r.text)
+  def version(key):
+    try:
+      return int(key.split('/')[0].split('.')[-1])
+    except ValueError:
+      return 0
+  return sorted(keys, key = version, reverse = True)
+
+def _match_pmc_cloud_key(file_name, keys):
+  '''Finds the bucket key of a figure. MultiCaRe file names end in ".jpg", which may have been appended to the original name (gr1.webp.jpg -> gr1.webp).'''
+  basenames = [(k, k.split('/')[-1]) for k in keys]
+  candidates = [file_name]
+  if file_name.lower().endswith('.jpg'):
+    candidates.append(file_name[:-4])
+  for candidate in candidates:
+    for key, base in basenames:
+      if base == candidate:
+        return key
+  stem = file_name.split('.')[0].lower()
+  for key, base in basenames:
+    if base.lower().endswith(_IMAGE_EXTENSIONS) and base.split('.')[0].lower() == stem:
+      return key
+  return None
 
   ########### MulticareCreator Class ###########
 
@@ -2323,7 +2356,11 @@ class ImagePreprocessor():
   def _run_image_processing(self, folder):
 
     '''
-    This method is used to get the image files from the API from Europe PMC, and then process them.
+    Downloads the figures of each article and processes them.
+    Figures come one by one from the PMC Cloud Service (public S3 bucket), the source PMC recommends since its FTP
+    packages were retired in August 2026. Europe PMC's supplementaryFiles package is used only if the bucket cannot be
+    listed for an article (it can take minutes per article). Downloads run in a few threads; processing and
+    checkpoints stay sequential and in order, so resuming works as before.
     '''
 
     # Getting checkpoints.
@@ -2334,47 +2371,88 @@ class ImagePreprocessor():
 
     # Getting image data.
     split_df = pd.read_csv(f"{folder}/labeled_images.csv")
-    # image_dicts = list(split_df['subcaption_id'].apply(self._get_subimage_data))
     image_dicts = list(split_df['file'].apply(self._get_subimage_data))
     image_data = self._get_image_data(image_dicts, processed_pmcid_list)
 
-    for img in tqdm(image_data):
-      pmcid = img['pmcid']
-      url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/supplementaryFiles?includeInlineImage=true"
-      r = _http_get(url)
-      file_folder = 'supplementary_files'
-      if str(r) != "<Response [200]>": # In case there is any API error.
+    workers = max(1, int(getattr(self, 'image_download_workers', 8)))
+    with ThreadPoolExecutor(max_workers = workers) as executor:
+      downloads = executor.map(self._safe_download_article_figures, image_data)
+      for img, local_files in tqdm(zip(image_data, downloads), total = len(image_data)):
+        pmcid = img['pmcid']
         for file_ in img['image_dicts']:
-          with open(f"{progress_folder}/{pmcid}_{file_['file_name']}_api-error.txt", 'w') as file:
-            file.write('')
-      else:
-        try:
-          with open(f'{file_folder}.zip', 'wb') as f:
-            f.write(r.content)
-          shutil.unpack_archive(f'{file_folder}.zip', file_folder)
-          file_list = os.listdir(file_folder)
-
-          for file_ in img['image_dicts']:
-            if file_['file_name'] in file_list:
-              old_file_name = f"{file_folder}/{file_['file_name']}"
-              input_path = f"{file_folder}/{pmcid}_{file_['file_name']}"
-              os.rename(old_file_name, input_path)
-              output_paths = [f"{processed_image_folder}/{f['subcaption_id']}" for f in file_['subimage_dicts']]
-              subimage_amount = file_['image_amount']
-              self._process_image(input_path, output_paths, subimage_amount, progress_folder, processed_image_folder)
-            else: # In case the name of an image is not found in the list of files corresponding to a certain PMCID.
-              with open(f"{progress_folder}/{pmcid}_{file_['file_name']}_image-not-found.txt", 'w') as file:
-                file.write('')
-
-          if os.listdir(file_folder): # Files are removed from the temporary folder.
-            for f in os.listdir(file_folder):
-              os.remove(f"{file_folder}/{f}")
-
-        except: # In case there is any API error (exceptional articles that are not open access).
-          for file_ in img['image_dicts']:
+          name = file_['file_name']
+          input_path = local_files.get(name) if isinstance(local_files, dict) else None
+          if local_files is None:
+            self._write_progress(progress_folder, pmcid, name, 'api-error')
+          elif input_path is None:
+            self._write_progress(progress_folder, pmcid, name, 'image-not-found')
+          else:
+            output_paths = [f"{processed_image_folder}/{f['subcaption_id']}" for f in file_['subimage_dicts']]
             try:
-              with open(f"{progress_folder}/{pmcid}_{file_['file_name']}_api-error.txt", 'w') as file:
-                file.write('')
-            except:
-              with open(f"{progress_folder}/{pmcid}_{file_['file_name'][:5]}_api-error.txt", 'w') as file: ## to avoid an error in one particular case.
-                file.write('')
+              self._process_image(input_path, output_paths, file_['image_amount'], progress_folder, processed_image_folder)
+            except Exception:
+              self._write_progress(progress_folder, pmcid, name, 'processing-error')
+        shutil.rmtree(os.path.join('supplementary_files', pmcid), ignore_errors = True)
+
+  def _write_progress(self, progress_folder, pmcid, file_name, status):
+    try:
+      with open(f"{progress_folder}/{pmcid}_{file_name}_{status}.txt", 'w') as file:
+        file.write('')
+    except OSError:
+      with open(f"{progress_folder}/{pmcid}_{file_name[:5]}_{status}.txt", 'w') as file: # very long or unusual file names
+        file.write('')
+
+  def _safe_download_article_figures(self, img):
+    try:
+      return self._download_article_figures(img)
+    except Exception:
+      return None
+
+  def _download_article_figures(self, img):
+
+    '''
+    Returns {file_name: local_path} for the figures of one article that could be downloaded (missing ones are left out),
+    or None if neither source could be reached.
+    '''
+
+    pmcid = img['pmcid']
+    file_names = [f['file_name'] for f in img['image_dicts']]
+    local_folder = os.path.join('supplementary_files', pmcid)
+    os.makedirs(local_folder, exist_ok = True)
+    keys = _list_pmc_cloud(pmcid)
+    if keys is not None:
+      local_files = {}
+      for name in file_names:
+        key = _match_pmc_cloud_key(name, keys)
+        if key is None:
+          continue
+        r = _http_get(f"{PMC_CLOUD_URL}/{key}", timeout = 60)
+        if r.status_code == 200 and r.content:
+          path = os.path.join(local_folder, f"{pmcid}_{name}")
+          with open(path, 'wb') as f:
+            f.write(r.content)
+          local_files[name] = path
+      return local_files
+    return self._download_from_europepmc(pmcid, file_names, local_folder)
+
+  def _download_from_europepmc(self, pmcid, file_names, local_folder):
+    url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/supplementaryFiles?includeInlineImage=true"
+    r = _http_get(url, timeout = 300, retries = 1)
+    if r.status_code != 200:
+      return None
+    try:
+      zip_path = os.path.join(local_folder, 'package.zip')
+      with open(zip_path, 'wb') as f:
+        f.write(r.content)
+      unpacked = os.path.join(local_folder, 'package')
+      shutil.unpack_archive(zip_path, unpacked)
+      available = os.listdir(unpacked)
+      local_files = {}
+      for name in file_names:
+        if name in available:
+          path = os.path.join(local_folder, f"{pmcid}_{name}")
+          os.rename(os.path.join(unpacked, name), path)
+          local_files[name] = path
+      return local_files
+    except Exception: # exceptional articles that are not open access
+      return None

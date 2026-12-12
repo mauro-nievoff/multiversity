@@ -1,0 +1,99 @@
+import os
+
+import cv2
+import numpy as np
+import pandas as pd
+import requests
+
+import multiversity.multicare_creator as mcc
+
+LISTING = '''<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>
+<Contents><Key>PMC111.1/PMC111.1.json</Key></Contents>
+<Contents><Key>PMC111.1/gr1.webp</Key></Contents>
+<Contents><Key>PMC111.1/cureus-i01.jpg</Key></Contents>
+<Contents><Key>PMC111.2/gr1.webp</Key></Contents>
+</ListBucketResult>'''
+
+
+def response(status, content=b''):
+  r = requests.Response()
+  r.status_code = status
+  r._content = content
+  return r
+
+
+def jpeg_bytes():
+  img = np.full((300, 300, 3), 255, np.uint8)
+  cv2.rectangle(img, (20, 20), (280, 280), (0, 0, 0), 3)
+  return cv2.imencode('.jpg', img)[1].tobytes()
+
+
+def test_match_key_handles_appended_jpg_and_versions():
+  keys = ['PMC111.2/gr1.webp', 'PMC111.1/PMC111.1.json', 'PMC111.1/gr1.webp', 'PMC111.1/cureus-i01.jpg']
+  assert mcc._match_pmc_cloud_key('gr1.webp.jpg', keys) == 'PMC111.2/gr1.webp'
+  assert mcc._match_pmc_cloud_key('cureus-i01.jpg', keys) == 'PMC111.1/cureus-i01.jpg'
+  assert mcc._match_pmc_cloud_key('gr1.jpg', keys) == 'PMC111.2/gr1.webp'
+  assert mcc._match_pmc_cloud_key('missing.jpg', keys) is None
+
+
+def test_list_sorts_newest_version_first(monkeypatch):
+  monkeypatch.setattr(mcc, '_http_get', lambda url, timeout=60, retries=3: response(200, LISTING.encode()))
+  keys = mcc._list_pmc_cloud('PMC111')
+  assert keys[0].startswith('PMC111.2/')
+  monkeypatch.setattr(mcc, '_http_get', lambda url, timeout=60, retries=3: response(599))
+  assert mcc._list_pmc_cloud('PMC111') is None
+
+
+def make_split(tmp_path):
+  folder = tmp_path / 'split_1_of_1'
+  (folder / 'progress').mkdir(parents=True)
+  (folder / 'processed_images').mkdir()
+  files = ['PMC111_gr1.webp_fig1_1_1.jpg', 'PMC111_missing_fig2_1_1.jpg', 'PMC222_a_fig1_1_1.jpg']
+  pd.DataFrame({'file': files}).explode('file').reset_index().to_csv(folder / 'labeled_images.csv')
+  return folder
+
+
+def test_run_image_processing_uses_bucket_and_checkpoints(tmp_path, monkeypatch):
+  monkeypatch.chdir(tmp_path)
+  folder = make_split(tmp_path)
+  calls = []
+
+  def fake_get(url, timeout=60, retries=3):
+    calls.append(url)
+    if 'list-type=2' in url and 'PMC111' in url:
+      return response(200, LISTING.encode())
+    if 'list-type=2' in url:
+      return response(200, b'<ListBucketResult></ListBucketResult>')
+    if url.endswith('/gr1.webp'):
+      return response(200, jpeg_bytes())
+    return response(404)
+
+  monkeypatch.setattr(mcc, '_http_get', fake_get)
+  ip = mcc.ImagePreprocessor.__new__(mcc.ImagePreprocessor)
+  ip.gaussian_n, ip.low_canny, ip.high_canny, ip.edge_minimum, ip.min_size, ip.cropping_iterations = 13, 1, 20, 100, 100, 3
+  ip.image_download_workers = 2
+  ip._run_image_processing(str(folder))
+
+  progress = sorted(os.listdir(folder / 'progress'))
+  assert any(p.startswith('PMC111_gr1.webp.jpg_') for p in progress)
+  assert 'PMC111_missing.jpg_image-not-found.txt' in progress
+  assert 'PMC222_a.jpg_image-not-found.txt' in progress
+  assert not any('europepmc' in c for c in calls)  # the slow source was never used
+  assert not os.listdir('supplementary_files')      # temporary files cleaned up
+
+
+def test_falls_back_to_europepmc_only_when_bucket_unreachable(tmp_path, monkeypatch):
+  monkeypatch.chdir(tmp_path)
+  folder = make_split(tmp_path)
+  calls = []
+
+  def fake_get(url, timeout=60, retries=3):
+    calls.append(url)
+    return response(599)
+
+  monkeypatch.setattr(mcc, '_http_get', fake_get)
+  ip = mcc.ImagePreprocessor.__new__(mcc.ImagePreprocessor)
+  ip.image_download_workers = 1
+  ip._run_image_processing(str(folder))
+  assert any('europepmc' in c for c in calls)
+  assert 'PMC222_a.jpg_api-error.txt' in os.listdir(folder / 'progress')
