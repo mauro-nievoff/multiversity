@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.2
+
+### Fixed
+- **Image download.** Europe PMC's `supplementaryFiles` service, used to fetch each article's figures, now takes minutes per article (about 165 s in a test) or times out, which made the image step take weeks. Figures are now downloaded one by one from the PMC Cloud Service (the public `pmc-oa-opendata` S3 bucket that PMC recommends since its FTP packages were retired in August 2026), in up to 8 threads (`image_download_workers`). Europe PMC is only used if the bucket cannot be listed for an article. Processing and checkpoints stay sequential, so a stopped run resumes as before. Names such as `gr1.webp.jpg` are matched to the bucket's `gr1.webp`.
+
+### Changed
+- Update notebook: a restore from the Drive backup skips the per-article JSONs of finished data splits (their articles are all in `partial_dataset.json`), so it takes minutes instead of hours. The backup no longer uses `--delete`.
+
+### Note on 2.1.1
+- The "known issue" below turned out to be wrong: articles added to PMC after August 2026 are downloaded normally.
+
 ## 2.1.1
 
 ### Fixed
