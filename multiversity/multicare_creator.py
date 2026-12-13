@@ -54,6 +54,33 @@ def _http_get(url, timeout = 60, retries = 3):
   failed.url = url
   return failed
 
+def _gpu_available():
+  try:
+    import torch
+    return torch.cuda.is_available()
+  except Exception:
+    return False
+
+def _patch_classifier_pipeline(path):
+  '''The MultiCaReClassifier pipeline always runs on CPU and in half precision, which is very slow on a CPU.
+  Make it use the GPU when there is one, and full precision on a CPU. Does nothing if the file looks different.'''
+  if not os.path.exists(path):
+    return
+  with open(path) as fh:
+    code = fh.read()
+  if '_MULTIVERSITY_PATCHED' in code:
+    return
+  patched = re.sub(r"device\s*=\s*['\"]cpu['\"]", "device = 'cuda' if _GPU else 'cpu'", code)
+  patched = re.sub(r"(vision_learner\((?:[^()]|\([^()]*\))*\))\.to_fp16\(\)", r"_half(\1)", patched)
+  if patched == code:
+    print('The classifier pipeline was not changed (unexpected format); it may run slowly on CPU.')
+    return
+  header = ("# _MULTIVERSITY_PATCHED: GPU when available; half precision only on GPU.\n"
+            "import torch as _torch\n_GPU = _torch.cuda.is_available()\n"
+            "def _half(learn):\n  return learn.to_fp16() if _GPU else learn\n")
+  with open(path, 'w') as fh:
+    fh.write(header + patched)
+
 PMC_CLOUD_URL = 'https://pmc-oa-opendata.s3.amazonaws.com'
 _IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.bmp')
 
@@ -601,6 +628,7 @@ class MulticareCreator():
         self.caption_df[col] = self.caption_df[col].apply(lambda x: ast.literal_eval(x) if ((isinstance(x, str)) and (len(x) > 0) and (x[0] == '[')) else x)
 
     snapshot_download(repo_id='mauro-nievoff/MultiCaReClassifier',local_dir=os.getcwd())
+    _patch_classifier_pipeline(os.path.join(os.getcwd(), 'pipeline.py'))
     in_subprocess = getattr(self, 'classify_in_subprocess', True)
     if not in_subprocess:
       from pipeline import MultiCaReClassifier
@@ -612,7 +640,23 @@ class MulticareCreator():
 
     self.temp_folder = os.path.join(self.main_folder, 'temp_folder')
 
-    batch_size = 500 if in_subprocess else 100
+    # Predictions are saved after every batch, so a restarted run continues where it stopped.
+    checkpoint_path = os.path.join(self.main_folder, 'classifier_predictions.jsonl')
+    if os.path.exists(checkpoint_path):
+      done = pd.read_json(checkpoint_path, lines = True)
+      if len(done):
+        done = done.drop_duplicates('file', keep = 'last')
+        done = done[[c for c in ['file'] + ml_cols if c in done.columns]]
+        self.caption_df = pd.merge(self.caption_df, done, on = 'file', how = 'left', suffixes = ('_x', '_y'))
+        for col in ml_cols:
+          if col + '_y' in self.caption_df.columns:
+            self.caption_df[col] = self.caption_df[col + '_x'].combine_first(self.caption_df[col + '_y'])
+            self.caption_df.drop([col + '_x', col + '_y'], axis = 1, inplace = True)
+        print(f'Resuming the classification: {len(done)} images were already classified.')
+
+    gpu = _gpu_available()
+    print('The classifier runs on ' + ('GPU.' if gpu else 'CPU (slow: a GPU runtime is much faster).'))
+    batch_size = getattr(self, 'classifier_batch_size', None) or (4000 if gpu else 1000) if in_subprocess else 100
     attempted = set()  # files sent to the classifier once are not retried, so a failing image cannot loop forever
     while True:
       pending = self.caption_df[self.caption_df['ml_labels_for_supervised_classification'].isna() & ~self.caption_df['file'].isin(attempted)]
@@ -646,6 +690,10 @@ class MulticareCreator():
         prediction_df = prediction_df.drop('file_path', axis = 1)
 
       prediction_df = prediction_df[[c for c in ['file'] + ml_cols if c in prediction_df.columns]]
+      if len(prediction_df):
+        lines = prediction_df.to_json(orient = 'records', lines = True)
+        with open(checkpoint_path, 'a') as fh:
+          fh.write(lines if lines.endswith('\n') else lines + '\n')
       self.caption_df = pd.merge(self.caption_df, prediction_df, on='file', how='left')
 
       for col in ml_cols:
