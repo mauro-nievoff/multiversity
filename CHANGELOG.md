@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.4
+
+### Fixed
+- **Image classification on CPU took days.** The MultiCaReClassifier pipeline hard-codes `device = 'cpu'` and half precision (`to_fp16()`), which is very slow on a CPU: one batch of 500 images took more than 17 minutes (about 2 days for 83k images). After downloading the classifier, `pipeline.py` is now patched to use the GPU when there is one, and full precision on a CPU.
+- **Classification lost on disconnection.** Predictions were only kept in memory, and the caption table they were saved into is rebuilt on every run. They are now appended to `classifier_predictions.jsonl` after each batch, and a restarted run continues where it stopped.
+
+### Changed
+- Batches of 4,000 images on GPU and 1,000 on CPU (set `classifier_batch_size` to change it), so the models are loaded far fewer times.
+
 ## 2.1.3
 
 ### Fixed
