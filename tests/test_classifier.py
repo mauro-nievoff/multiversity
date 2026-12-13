@@ -87,3 +87,26 @@ def test_classification_checkpoints_and_resumes(tmp_path, monkeypatch):
   assert sum(len(r) for r in runs) == 3  # only the 3 images not yet classified
   assert creator.caption_df['ml_labels_for_supervised_classification'].notna().all()
   assert set(creator.caption_df['image_type']) == {'radiology', 'chart'}
+
+
+def test_predictions_saved_only_in_the_csv_are_kept(tmp_path, monkeypatch):
+  monkeypatch.chdir(tmp_path)
+  # An older run classified two images and saved them only in captions_and_labels.csv.
+  pd.DataFrame({'file': ['PMC1_0_1_1.jpg', 'PMC1_1_1_1.jpg', 'PMC1_2_1_1.jpg'],
+                'ml_labels_for_supervised_classification': ["['radiology', 'ct']", "['chart']", None],
+                'image_type': ['radiology', 'chart', None]}).to_csv(tmp_path / 'captions_and_labels.csv', index=False)
+  creator = make_creator(tmp_path, 3)
+  creator._seed_classifier_checkpoint()
+  lines = [json.loads(l) for l in (tmp_path / 'classifier_predictions.jsonl').read_text().splitlines()]
+  assert {l['file'] for l in lines} == {'PMC1_0_1_1.jpg', 'PMC1_1_1_1.jpg'}
+  assert lines[0]['ml_labels_for_supervised_classification'] == ['radiology', 'ct']
+  creator._seed_classifier_checkpoint()  # not duplicated
+  assert len((tmp_path / 'classifier_predictions.jsonl').read_text().splitlines()) == 2
+
+  monkeypatch.setattr(mcc, 'snapshot_download', lambda **k: None)
+  runs = []
+  monkeypatch.setattr(mcc.subprocess, 'run', lambda cmd, check=True: (runs.append(sorted(os.listdir(cmd[3]))),
+                      json.dump([{'file': n, 'ml_labels_for_supervised_classification': ['z']} for n in sorted(os.listdir(cmd[3]))],
+                                open(cmd[5], 'w'))))
+  creator.classify_medical_images()
+  assert runs == [['PMC1_2_1_1.jpg']]

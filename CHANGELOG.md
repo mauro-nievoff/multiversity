@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.5
+
+### Fixed
+- A run made with 2.1.3 or earlier saves its image predictions only in `captions_and_labels.csv`, which the next run rebuilds before classifying. Before the file is rebuilt, any predictions in it are now added to `classifier_predictions.jsonl`, so the classification resumes from them instead of starting over.
+
 ## 2.1.4
 
 ### Fixed

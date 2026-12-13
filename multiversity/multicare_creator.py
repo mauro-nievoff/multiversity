@@ -225,6 +225,7 @@ class MulticareCreator():
     self.caption_df = self._create_caption_df()
 
     # The updated df is saved and temporary files are removed
+    self._seed_classifier_checkpoint()  # keep the predictions of an earlier, interrupted run before the file is overwritten
     self.caption_df.to_csv(f'{self.crd.main_folder}/captions_and_labels.csv', index = False)
     self.classify_medical_images()
     for col in ['gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification']:
@@ -237,6 +238,37 @@ class MulticareCreator():
     print('The dataset was successfully created!')
 
   ### Auxiliary methods
+
+  def _seed_classifier_checkpoint(self):
+
+    '''If captions_and_labels.csv already holds classifier predictions from an earlier run (for example a run made with an
+    older version, which only saved them there), they are added to classifier_predictions.jsonl so that they are not lost
+    when the file is rebuilt, and the classification resumes from them.'''
+
+    csv_path = os.path.join(self.main_folder, 'captions_and_labels.csv')
+    checkpoint_path = os.path.join(self.main_folder, 'classifier_predictions.jsonl')
+    if not os.path.exists(csv_path):
+      return
+    ml_cols = ['ml_labels_for_supervised_classification', 'image_type', 'image_subtype', 'radiology_region', 'radiology_region_granular', 'radiology_view']
+    try:
+      old = pd.read_csv(csv_path, low_memory = False)
+    except Exception:
+      return
+    if 'file' not in old.columns or 'ml_labels_for_supervised_classification' not in old.columns:
+      return
+    old = old[old['ml_labels_for_supervised_classification'].notna()]
+    if os.path.exists(checkpoint_path):
+      done = set(pd.read_json(checkpoint_path, lines = True).get('file', pd.Series(dtype = str)))
+      old = old[~old['file'].isin(done)]
+    if old.empty:
+      return
+    old = old[[c for c in ['file'] + ml_cols if c in old.columns]].copy()
+    old['ml_labels_for_supervised_classification'] = old['ml_labels_for_supervised_classification'].apply(
+      lambda x: ast.literal_eval(x) if isinstance(x, str) and x.startswith('[') else x)
+    lines = old.to_json(orient = 'records', lines = True)
+    with open(checkpoint_path, 'a') as fh:
+      fh.write(lines if lines.endswith('\n') else lines + '\n')
+    print(f'{len(old)} image predictions from an earlier run were kept for the classification checkpoint.')
 
   def _filter_duplicated_case_reports(self, previous_pmcid_list):
 
