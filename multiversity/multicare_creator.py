@@ -16,6 +16,7 @@ import calendar
 import time
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 import sys
 import pyarrow as pa
 from multiversity import _pubmed
@@ -276,17 +277,15 @@ class MulticareCreator():
           for file_ in file_list:
             downloaded_files.append(file_)
 
-    comparison_list = downloaded_files.copy()
-    subcaption_ids = list(self.cp.label_dataset['file'])
-
+    # Each downloaded file can match one caption row (same result as removing matches from a list, but linear time:
+    # the list version took hours with ~100k images).
+    available = Counter(downloaded_files)
     outcome = []
-    for id in tqdm(subcaption_ids):
+    for id in tqdm(list(self.cp.label_dataset['file'])):
       status = 'not-found'
-      for element in comparison_list[::-1]:
-        if id == element:
-          status = 'ok'
-          comparison_list.remove(element)
-          break
+      if available[id] > 0:
+        status = 'ok'
+        available[id] -= 1
       outcome.append({'file': id, 'status': status})
 
     status_df = pd.DataFrame(outcome)

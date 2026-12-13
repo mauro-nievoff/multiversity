@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.3
+
+### Fixed
+- **Hours-long stall after the image step.** Checking which caption rows have a downloaded image compared every row against a list of all images and removed matches one by one (quadratic). With ~100k new images this ran for hours with no output. It now uses a counter: same result, seconds.
+
+### Changed
+- Update notebook: the restore from Drive always runs `rsync -u`, so an interrupted restore resumes where it stopped instead of being skipped.
+
 ## 2.1.2
 
 ### Fixed
