@@ -97,3 +97,19 @@ def test_falls_back_to_europepmc_only_when_bucket_unreachable(tmp_path, monkeypa
   ip._run_image_processing(str(folder))
   assert any('europepmc' in c for c in calls)
   assert 'PMC222_a.jpg_api-error.txt' in os.listdir(folder / 'progress')
+
+
+def test_download_status_matches_each_file_once(tmp_path):
+  creator = mcc.MulticareCreator.__new__(mcc.MulticareCreator)
+  creator.main_folder = str(tmp_path)
+  for n in range(1, 10):
+    (tmp_path / f'PMC{n}').mkdir()
+  (tmp_path / 'PMC1' / 'PMC12').mkdir()
+  for f in ['PMC12_a_1_1.jpg', 'PMC12_b_1_1.jpg']:
+    (tmp_path / 'PMC1' / 'PMC12' / f).write_bytes(b'x')
+
+  class CP: pass
+  creator.cp = CP()
+  creator.cp.label_dataset = pd.DataFrame({'file': ['PMC12_a_1_1.jpg', 'PMC12_b_1_1.jpg', 'PMC12_c_1_1.jpg'], 'x': [1, 2, 3]})
+  creator._filter_images_dataset_by_download_status()
+  assert sorted(creator.cp.label_dataset['file']) == ['PMC12_a_1_1.jpg', 'PMC12_b_1_1.jpg']
