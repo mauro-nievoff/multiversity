@@ -792,7 +792,7 @@ class MulticareCreator():
     else:
       self.previous_version_directory = os.path.join(self.main_folder, 'previous_version_dataset')
 
-    self.mdc = MedicalDatasetCreator(directory = self.main_folder, master_dataset_path = self.previous_version_directory)
+    self.mdc = MedicalDatasetCreator(directory = self.main_folder, master_dataset_path = self.previous_version_directory, images = 'all')  # the update copies every previous image
 
     self.pmcid_list = list(self.mdc.full_metadata['article_id'])
     self.start_year = str(int(sorted(self.mdc.year_list)[-1]) + negative_year_correction)

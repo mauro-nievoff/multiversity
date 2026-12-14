@@ -11,16 +11,18 @@ from PIL import Image as PILImage
 import io
 
 from multiversity.zenodo import download_record, latest_record_id
+from multiversity.remote_images import RemoteImages
 
 class MedicalDatasetCreator():
 
-  def __init__(self, directory = 'MultiCaRe', master_dataset_path = '', version_id = '10079369'):
+  def __init__(self, directory = 'MultiCaRe', master_dataset_path = '', version_id = '10079369', images = 'on_demand'):
 
     '''The MedicalDatasetCreator class is used to create datasets based on the MultiCaRe Dataset given a list of filters and a dataset type.
 
     - directory (str): Name of the directory that will contain the MultiCaRe Dataset and all the datasets that are created based on it.
     - master_dataset_path (str): Name of the directory that contains the main MultiCaRe Dataset. By default, f'{directory}/whole_multicare_dataset' is considered.
     - version_id (str): ID of the version of the dataset (number found in the URL of the version: https://zenodo.org/records/{version_id}). As a default, the latest version is downloaded, using the conceptrecid (10079369). For version 1, please use use the multicare_v1 module from multiversity instead.
+    - images (str): 'on_demand' (default) downloads only the data files (about 0.5 GB) and fetches the images each subset needs from Zenodo when the subset is created. 'all' downloads every image zip at the start (about 10 GB). download_all_images() fetches them later.
     '''
 
     ### Creation of the directory
@@ -38,14 +40,26 @@ class MedicalDatasetCreator():
       raise Exception("For version 1 (version id 10079370), use the multicare_v1 module from multiversity.")
     self.version_id = version_id
 
+    if images not in ('on_demand', 'all'):
+      raise ValueError("images must be 'on_demand' or 'all'.")
+    self.images = images
+    self._remote = None
+
     ### The MultiCaRe Dataset is downloaded and unpacked (Zenodo is only contacted when the folder is empty)
     if os.listdir(self.whole_dataset_path) == []:
       if self.version_id == '10079369':
         self.version_id = latest_record_id('10079369')
-      print('Downloading the MultiCaRe Dataset from Zenodo. This may take approximately 5 to 10 minutes.')
+      if images == 'all':
+        print('Downloading the MultiCaRe Dataset from Zenodo (about 10 GB with all the images; this can take 30 minutes or more).')
+      else:
+        print('Downloading the MultiCaRe Dataset from Zenodo: data files only (about 0.5 GB). Images are fetched when you create a subset.')
       self._download_dataset()
     else:
       print('The MultiCaRe Dataset is already downloaded.')
+      record_file = os.path.join(self.whole_dataset_path, 'zenodo_record.json')
+      if os.path.exists(record_file):
+        with open(record_file) as fh:
+          self.version_id = json.load(fh)['record_id']
 
     ### The dataset files are imported
     print('Importing and pre-processing the main files.')
@@ -79,7 +93,26 @@ class MedicalDatasetCreator():
 
     '''Method used to download and unzip the MultiCaRe Dataset from Zenodo, file by file with MD5 checks. For version 1, use the multicare_v1 module from multiversity.'''
 
-    download_record(self.version_id, self.whole_dataset_path)
+    download_record(self.version_id, self.whole_dataset_path, skip_zips = getattr(self, 'images', 'all') == 'on_demand')
+    with open(os.path.join(self.whole_dataset_path, 'zenodo_record.json'), 'w') as fh:
+      json.dump({'record_id': str(self.version_id), 'images': getattr(self, 'images', 'all')}, fh)
+
+  def _remote_images(self):
+    if self._remote is None:
+      record_id = self.version_id if self.version_id != '10079369' else latest_record_id('10079369')
+      self._remote = RemoteImages(record_id, self.whole_dataset_path)
+    return self._remote
+
+  def _ensure_images(self, file_names):
+    '''Fetch from Zenodo the images of file_names that are not in the local copy yet (only those).'''
+    missing = [f for f in dict.fromkeys(file_names) if not os.path.exists(os.path.join(self.whole_dataset_path, f[:4], f[:5], f))]
+    if missing:
+      print(f'Fetching {len(missing)} images from Zenodo...')
+      self._remote_images().fetch(missing)
+
+  def download_all_images(self):
+    '''Download every image of the dataset (about 10 GB), so that no image needs to be fetched later.'''
+    self._remote_images().fetch(list(self.full_image_metadata_df['file']))
 
   ### create_dataset method
 
@@ -315,6 +348,7 @@ class MedicalDatasetCreator():
       self.filtered_image_metadata_df.rename({'patient_id': 'case_id'}, axis = 1, inplace = True)
 
       self.filtered_image_metadata_df.to_json(f"{self.directory}/{self.dataset_name}/image_metadata.json", orient='records', lines=True)
+      self._ensure_images(self.filtered_image_metadata_df['file'])
       for file_path in self.filtered_image_metadata_df['file_path']:
         new_path = f"{file_path}"
         old_path = f"{self.whole_dataset_path}/{'/'.join(file_path.split('/')[-3:])}"
@@ -322,6 +356,7 @@ class MedicalDatasetCreator():
         shutil.copy2(old_path, new_path)
 
     if self.dataset_type == 'case_series':
+      self._ensure_images(self.filtered_image_metadata_df['file'])
       for idx in range(len(self.filtered_image_metadata_df)):
         file_path = self.filtered_image_metadata_df['file_path'][idx]
         patient_id = self.filtered_image_metadata_df['patient_id'][idx]

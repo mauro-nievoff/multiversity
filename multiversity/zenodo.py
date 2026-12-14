@@ -82,10 +82,13 @@ def download_file(record_id, file_info, folder, retries=3):
   raise ZenodoDownloadError(f"{file_info['key']} failed its MD5 check {retries} times.")
 
 
-def download_record(record_id, folder, unpack_zips=True):
-  """Download every file of a Zenodo record into folder and unpack the image zips there."""
+def download_record(record_id, folder, unpack_zips=True, skip_zips=False):
+  """Download every file of a Zenodo record into folder and unpack the image zips there.
+  skip_zips=True downloads only the data files (the images can then be fetched on demand, see remote_images)."""
   os.makedirs(folder, exist_ok=True)
   files = record_files(record_id)
+  if skip_zips:
+    files = [f for f in files if not f["key"].lower().endswith(".zip")]
   print(f"Downloading {len(files)} files from Zenodo record {record_id}.")
   for f in files:
     download_file(record_id, f, folder)
