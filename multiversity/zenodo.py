@@ -149,7 +149,18 @@ def create_new_version_draft(token, record_id, upload_dir, files_to_replace, ver
     metadata["description"] = description
   body = {key: record[key] for key in ("access", "files", "pids", "custom_fields") if key in record}
   body["metadata"] = metadata
-  _check(session.put(draft_api, json=body, timeout=120), "Updating the version and date")
   url = f"https://zenodo.org/uploads/{draft_id}"
+  # Zenodo sometimes answers this update with an internal error (HTTP 500); retry, then try with the metadata alone.
+  response = None
+  for attempt, payload in enumerate([body, body, {"access": body.get("access"), "files": body.get("files"), "metadata": metadata}]):
+    if attempt:
+      time.sleep(10 * attempt)
+    response = session.put(draft_api, json={k: v for k, v in payload.items() if v is not None}, timeout=120)
+    if 200 <= response.status_code < 300:
+      break
+  if not 200 <= response.status_code < 300:
+    print(f"The files are uploaded, but Zenodo did not accept the new version and date (HTTP {response.status_code}). "
+          f"Set them by hand on the draft: {url}")
+    return url
   print(f"Draft ready, not published: {url}")
   return url

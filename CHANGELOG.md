@@ -3,6 +3,8 @@
 ## 2.1.5
 
 ### Fixed
+- The source package (sdist) did not include `requirements.txt`, which `setup.py` reads, so building or installing from it failed. Added `MANIFEST.in`.
+- `create_new_version_draft`: when Zenodo answers the version/date update with an internal error, it retries, then tries with the metadata alone, and if it still fails it says so and returns the draft's address (the files are already uploaded) instead of raising.
 - A run made with 2.1.3 or earlier saves its image predictions only in `captions_and_labels.csv`, which the next run rebuilds before classifying. Before the file is rebuilt, any predictions in it are now added to `classifier_predictions.jsonl`, so the classification resumes from them instead of starting over.
 
 ## 2.1.4
