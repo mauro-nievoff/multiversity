@@ -56,7 +56,7 @@ class MedicalDatasetCreator():
       if images == 'all':
         print(f"📥 Downloading {name} from Zenodo, with all the images (about 10 GB; this can take 30 minutes or more)...")
       else:
-        print(f"📥 Downloading {name} from Zenodo: data files only (about 0.5 GB, usually a minute or two)...")
+        print(f"📥 Downloading {name} from Zenodo: data files only (about 0.5 GB, usually less than 5 minutes)...")
       self._download_dataset()
     else:
       record_file = os.path.join(self.whole_dataset_path, 'zenodo_record.json')
