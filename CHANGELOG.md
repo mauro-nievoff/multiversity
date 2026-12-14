@@ -3,7 +3,7 @@
 ## 2.1.6
 
 ### Changed
-- **Images on demand.** `MedicalDatasetCreator()` now downloads only the data files at first (about 0.5 GB, a minute or two) instead of every image zip (about 10 GB, PMC1.zip alone 7.9 GB). When a subset is created, only its images are fetched from the zips on Zenodo with HTTP range requests: images close together in a zip come in one request, requests are spaced out and retried when Zenodo asks to slow down, and a zip is downloaded whole when a subset needs most of it. Each zip's table of contents is read once and saved. `images='all'` keeps the old behaviour, and `download_all_images()` fetches everything later. The update pipeline still downloads every image of the previous version.
+- **Images on demand.** `MedicalDatasetCreator()` now downloads only the data files at first (about 0.5 GB, a minute or two) instead of every image zip (about 10 GB, PMC1.zip alone 7.9 GB). When a subset is created, only its images are fetched from the zips on Zenodo with HTTP range requests: images close together in a zip come in one request, up to 4 requests run at a time (each one starting at least 1 s after the previous), they are retried when Zenodo asks to slow down, and a zip is downloaded whole when a subset needs more than about a third of it. Each zip's table of contents is read once and saved. `images='all'` keeps the old behaviour, and `download_all_images()` fetches everything later. The update pipeline still downloads every image of the previous version.
 
 ## 2.1.5
 

@@ -11,7 +11,9 @@ import json
 import os
 import shutil
 import struct
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import zipfile
 import zlib
 from urllib.parse import quote
@@ -66,15 +68,25 @@ class _RangeReader(io.RawIOBase):
 class RemoteImages:
   """Image files of a MultiCaRe Zenodo record, fetched on demand into folder (as folder/PMCn/PMCnm/<file>)."""
 
-  def __init__(self, record_id, folder, min_interval = 1.0, max_gap = 4 << 20, whole_zip_share = 0.6, session = None):
+  def __init__(self, record_id, folder, min_interval = 1.0, max_gap = 1 << 20, whole_zip_share = 0.35, workers = 4, session = None):
     self.record_id, self.folder = str(record_id), folder
-    self.min_interval, self.max_gap, self.whole_zip_share = min_interval, max_gap, whole_zip_share
-    self.session = session or requests.Session()
+    self.min_interval, self.max_gap, self.whole_zip_share, self.workers = min_interval, max_gap, whole_zip_share, workers
+    self._shared_session = session
+    self._local = threading.local()
+    self._pace = threading.Lock()
     self._last_request = 0.0
     self._zips = None
     self._indexes = {}
 
   # ---- HTTP ----
+
+  @property
+  def session(self):
+    if self._shared_session is not None:
+      return self._shared_session
+    if not hasattr(self._local, 'session'):
+      self._local.session = requests.Session()
+    return self._local.session
 
   def _url(self, key):
     return f"{ZENODO_API}/{self.record_id}/files/{quote(key)}/content"
@@ -83,10 +95,11 @@ class RemoteImages:
     """Bytes start..end (inclusive) of a file of the record, paced and retried."""
     last = None
     for attempt in range(retries):
-      wait = self.min_interval - (time.time() - self._last_request)
-      if wait > 0:
-        time.sleep(wait)
-      self._last_request = time.time()
+      with self._pace:  # requests start at least min_interval apart, whatever the number of workers
+        wait = self.min_interval - (time.time() - self._last_request)
+        if wait > 0:
+          time.sleep(wait)
+        self._last_request = time.time()
       try:
         r = self.session.get(self._url(key), headers = {'Range': f'bytes={start}-{end}'}, timeout = 300)
         if r.status_code == 206 and len(r.content) == end - start + 1:
@@ -209,16 +222,20 @@ class RemoteImages:
       if wanted > self.whole_zip_share * self.zips()[key]['size']:
         self._download_whole_zip(key)
         continue
-      print(f'{key}: fetching {len(entries)} images in {len(spans)} requests ({wanted / 1e6:.0f} MB).')
-      for span in tqdm(spans, desc = key, unit = 'request'):
-        end = min(span['end'], self.zips()[key]['size']) - 1
-        data = self._get_range(key, span['start'], end)
+      print(f'{key}: fetching {len(entries)} images in {len(spans)} requests ({wanted / 1e6:.0f} MB, {self.workers} at a time).')
+      size = self.zips()[key]['size']
+
+      def get_span(span):
+        data = self._get_range(key, span['start'], min(span['end'], size) - 1)
         for name, offset, csize, ctype, crc in span['members']:
           content = self._extract(data, span['start'], name, offset, csize, ctype, crc)
           if content is None:
-            single = self._get_range(key, offset, min(offset + 30 + (64 << 10) + csize, self.zips()[key]['size']) - 1)
+            single = self._get_range(key, offset, min(offset + 30 + (64 << 10) + csize, size) - 1)
             content = self._extract(single, offset, name, offset, csize, ctype, crc)
           self._save(name, content)
+
+      with ThreadPoolExecutor(max_workers = max(1, self.workers)) as pool:
+        list(tqdm(pool.map(get_span, spans), total = len(spans), desc = key, unit = 'request'))
     if not_found:
       print(f'{len(not_found)} images are not in this version of the dataset, e.g. {not_found[:3]}')
     return not_found

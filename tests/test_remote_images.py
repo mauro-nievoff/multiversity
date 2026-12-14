@@ -70,7 +70,7 @@ def test_neighbours_share_one_request_and_index_is_cached(tmp_path, monkeypatch)
   assert len(fake.calls) - index_calls <= 1 or len(fake.calls) <= 3
   # A new object reuses the table of contents saved on disk instead of reading it again.
   remote2, fake2, _, _ = make_remote(tmp_path, monkeypatch, max_gap=1 << 30, whole_zip_share=2)
-  remote2.session = fake
+  remote2._shared_session = fake
   calls_before = len(fake.calls)
   remote2.fetch(sorted(files)[5:8])
   assert len(fake.calls) - calls_before == 1
@@ -142,3 +142,10 @@ def test_data_files_only_download(tmp_path, monkeypatch):
   monkeypatch.setattr(zen, 'download_file', lambda rid, f, folder: got.append(f['key']))
   zen.download_record('1', str(tmp_path), skip_zips=True)
   assert got == ['cases.parquet']
+
+
+def test_parallel_workers_fetch_everything_correctly(tmp_path, monkeypatch):
+  remote, fake, files, blob = make_remote(tmp_path, monkeypatch, n=120, max_gap=0, workers=4, whole_zip_share=2)
+  wanted = sorted(files)[::2]
+  assert remote.fetch(wanted) == []
+  assert all(open(remote.local_path(n), 'rb').read() == files[n] for n in wanted)
