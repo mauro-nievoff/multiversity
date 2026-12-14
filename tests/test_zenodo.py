@@ -1,3 +1,4 @@
+import json
 import hashlib
 import io
 import os
@@ -84,9 +85,12 @@ def test_dataset_creator_uses_per_file_download(tmp_path):
   from multiversity.multicare_dataset import MedicalDatasetCreator
   mdc = object.__new__(MedicalDatasetCreator)
   mdc.version_id, mdc.whole_dataset_path = '20416562', str(tmp_path)
-  with mock.patch('multiversity.multicare_dataset.download_record') as dl:
-    mdc._download_dataset()
-  dl.assert_called_once_with('20416562', str(tmp_path))
+  for images, skip in [('on_demand', True), ('all', False)]:
+    mdc.images = images
+    with mock.patch('multiversity.multicare_dataset.download_record') as dl:
+      mdc._download_dataset()
+    dl.assert_called_once_with('20416562', str(tmp_path), skip_zips=skip)
+    assert json.load(open(tmp_path / 'zenodo_record.json'))['record_id'] == '20416562'
 
 
 def test_new_version_draft_replaces_only_named_files(tmp_path):

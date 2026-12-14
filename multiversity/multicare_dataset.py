@@ -10,17 +10,19 @@ from IPython.display import Image, Markdown, display
 from PIL import Image as PILImage
 import io
 
-from multiversity.zenodo import download_record, latest_record_id
+from multiversity.zenodo import download_record, latest_record_id, record_version
+from multiversity.remote_images import RemoteImages
 
 class MedicalDatasetCreator():
 
-  def __init__(self, directory = 'MultiCaRe', master_dataset_path = '', version_id = '10079369'):
+  def __init__(self, directory = 'MultiCaRe', master_dataset_path = '', version_id = '10079369', images = 'on_demand'):
 
     '''The MedicalDatasetCreator class is used to create datasets based on the MultiCaRe Dataset given a list of filters and a dataset type.
 
     - directory (str): Name of the directory that will contain the MultiCaRe Dataset and all the datasets that are created based on it.
     - master_dataset_path (str): Name of the directory that contains the main MultiCaRe Dataset. By default, f'{directory}/whole_multicare_dataset' is considered.
     - version_id (str): ID of the version of the dataset (number found in the URL of the version: https://zenodo.org/records/{version_id}). As a default, the latest version is downloaded, using the conceptrecid (10079369). For version 1, please use use the multicare_v1 module from multiversity instead.
+    - images (str): 'on_demand' (default) downloads only the data files (about 0.5 GB) and fetches the images each subset needs from Zenodo when the subset is created. 'all' downloads every image zip at the start (about 10 GB). download_all_images() fetches them later.
     '''
 
     ### Creation of the directory
@@ -38,17 +40,35 @@ class MedicalDatasetCreator():
       raise Exception("For version 1 (version id 10079370), use the multicare_v1 module from multiversity.")
     self.version_id = version_id
 
+    if images not in ('on_demand', 'all'):
+      raise ValueError("images must be 'on_demand' or 'all'.")
+    self.images = images
+    self._remote = None
+
     ### The MultiCaRe Dataset is downloaded and unpacked (Zenodo is only contacted when the folder is empty)
-    if os.listdir(self.whole_dataset_path) == []:
+    self.version_label = None
+    first_download = os.listdir(self.whole_dataset_path) == []
+    if first_download:
       if self.version_id == '10079369':
         self.version_id = latest_record_id('10079369')
-      print('Downloading the MultiCaRe Dataset from Zenodo. This may take approximately 5 to 10 minutes.')
+      self.version_label = record_version(self.version_id)
+      name = f"MultiCaRe v{self.version_label}" if self.version_label else 'the MultiCaRe Dataset'
+      if images == 'all':
+        print(f"📥 Downloading {name} from Zenodo, with all the images (about 10 GB; this can take 30 minutes or more)...")
+      else:
+        print(f"📥 Downloading {name} from Zenodo: data files only (about 0.5 GB, usually a minute or two)...")
       self._download_dataset()
     else:
-      print('The MultiCaRe Dataset is already downloaded.')
+      record_file = os.path.join(self.whole_dataset_path, 'zenodo_record.json')
+      if os.path.exists(record_file):
+        with open(record_file) as fh:
+          record = json.load(fh)
+        self.version_id, self.version_label = record['record_id'], record.get('version')
+      name = f"MultiCaRe v{self.version_label}" if self.version_label else 'The MultiCaRe Dataset'
+      print(f"📂 {name} found in {self.whole_dataset_path}.")
 
     ### The dataset files are imported
-    print('Importing and pre-processing the main files.')
+    print('⏳ Loading the data...')
     self.full_metadata = pq.read_table(f"{self.whole_dataset_path}/metadata.parquet").to_pydict()
     self.full_cases = pq.read_table(f"{self.whole_dataset_path}/cases.parquet").to_pydict()
     self.full_image_metadata_df = pd.read_csv(f"{self.whole_dataset_path}/captions_and_labels.csv", low_memory=False)
@@ -73,17 +93,56 @@ class MedicalDatasetCreator():
     self.age_list = list(set([c['age'] for case_list in self.full_cases['cases'] for c in case_list]))
     self.gender_list = list(set([c['gender'] for case_list in self.full_cases['cases'] for c in case_list]))
     self.image_label_list = [l for l in self.full_image_metadata_df.gt_labels_for_semisupervised_classification.explode().unique() if type(l) == str]
-    print('Done!')
+    self._print_welcome(first_download)
 
   def _download_dataset(self):
 
     '''Method used to download and unzip the MultiCaRe Dataset from Zenodo, file by file with MD5 checks. For version 1, use the multicare_v1 module from multiversity.'''
 
-    download_record(self.version_id, self.whole_dataset_path)
+    download_record(self.version_id, self.whole_dataset_path, skip_zips = getattr(self, 'images', 'all') == 'on_demand')
+    with open(os.path.join(self.whole_dataset_path, 'zenodo_record.json'), 'w') as fh:
+      json.dump({'record_id': str(self.version_id), 'version': getattr(self, 'version_label', None), 'images': getattr(self, 'images', 'all')}, fh)
+
+  def _print_welcome(self, first_download):
+    articles = len(self.full_metadata['article_id'])
+    cases = sum(len(c) for c in self.full_cases['cases'])
+    images = len(self.full_image_metadata_df)
+    version = f" v{self.version_label}" if self.version_label else ''
+    local_images = any(os.path.isdir(os.path.join(self.whole_dataset_path, f'PMC{n}')) and os.listdir(os.path.join(self.whole_dataset_path, f'PMC{n}')) for n in range(1, 10))
+    lines = [f"✅ MultiCaRe{version} is ready: {articles:,} case reports · {cases:,} clinical cases · {images:,} images.", '']
+    if self.images == 'on_demand' and not local_images:
+      lines += ["🖼️  Images are fetched from Zenodo when you create a subset (only the ones it needs).",
+                "    To download every image now (about 10 GB): mdc.download_all_images()", '']
+    lines += ["🔎 Next: mdc.create_dataset(dataset_name=..., filter_list=[...], dataset_type='multimodal')",
+              "📖 Docs and examples: https://github.com/mauro-nievoff/MultiCaRe_Dataset"]
+    if first_download:
+      lines += ['',
+                "📝 If you use MultiCaRe, please cite:",
+                "    Nievas Offidani M, Roffet F, González Galtier MC, Massiris M, Delrieux C. An Open-Source Clinical Case Dataset",
+                "    for Medical Image Classification and Multimodal AI Applications. Data. 2025;10(8):123. https://doi.org/10.3390/data10080123",
+                "⭐ Find it useful? A star on GitHub helps others discover it."]
+    print('\n'.join(lines))
+
+  def _remote_images(self):
+    if self._remote is None:
+      record_id = self.version_id if self.version_id != '10079369' else latest_record_id('10079369')
+      self._remote = RemoteImages(record_id, self.whole_dataset_path)
+    return self._remote
+
+  def _ensure_images(self, file_names):
+    '''Fetch from Zenodo the images of file_names that are not in the local copy yet (only those).'''
+    missing = [f for f in dict.fromkeys(file_names) if not os.path.exists(os.path.join(self.whole_dataset_path, f[:4], f[:5], f))]
+    if missing:
+      print(f"🖼️  Fetching {len(missing):,} images from Zenodo (only the ones this subset needs)...")
+      self._remote_images().fetch(missing)
+
+  def download_all_images(self):
+    '''Download every image of the dataset (about 10 GB), so that no image needs to be fetched later.'''
+    self._remote_images().fetch(list(self.full_image_metadata_df['file']))
 
   ### create_dataset method
 
-  def create_dataset(self, dataset_name, filter_list, dataset_type = 'multimodal', image_token = None, label_filter_column = 'both'):
+  def create_dataset(self, dataset_name, filter_list, dataset_type = 'multimodal', image_token = None, label_filter_column = 'both', max_images = 1000):
 
     '''The create_dataset method is used to create a customized subset from the MultiCaRe Dataset.
 
@@ -102,6 +161,7 @@ class MedicalDatasetCreator():
       - case_series: The dataset contains a folder with images (there is one folder per patient), and a csv file with cases including case_id, pmcid, case_text, age, gender, link to the case report article, amount_of_images for the specific case, and image_folder.
     - image_token (str): the token used to replace figure references mentioned in case text (e.g. if it is set to <image_token>, 'there is a mass in Figure 1' will become 'there is a mass in <image_token>'). If None (default value), the corresponding image file name is used as an image token.
     - label_filter_column (str): label column used for filters, the possible values are 'gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification', or 'both' (by default).
+    - max_images (int or None): most images in an image, multimodal or case_series subset (1000 by default). When more images match the filters, this many are picked at random (always the same ones for the same filters). Use None to include all of them.
 
     Before creating any filter, you can check the parameters with possible values: year_list, license_list, keyword_list, mesh_term_list, age_list, gender_list and image_label_list.
     For example, you can get all the possible keywords present in the whole dataset by using the code below.
@@ -267,6 +327,18 @@ class MedicalDatasetCreator():
       common_pmcids = set([m['pmcid'] for m in self.filtered_metadata]) & set([c['case_id'].split('_')[0] for c in self.filtered_cases])
       common_cases = set([c['case_id'] for c in self.filtered_cases])
 
+    ### Images are capped at max_images (picked at random, with a fixed seed so the same filters give the same subset)
+    self.matching_images = None
+    if self.dataset_type in ['image', 'multimodal', 'case_series']:
+      keep = self.filtered_image_metadata_df['patient_id'].apply(lambda x: x.split('_')[0]).isin(common_pmcids) & self.filtered_image_metadata_df['patient_id'].isin(common_cases)
+      self.filtered_image_metadata_df = self.filtered_image_metadata_df[keep].reset_index(drop = True)
+      if max_images is not None and len(self.filtered_image_metadata_df) > max_images:
+        self.matching_images = len(self.filtered_image_metadata_df)
+        self.filtered_image_metadata_df = self.filtered_image_metadata_df.sample(n = max_images, random_state = 0).sort_index().reset_index(drop = True)
+        if self.dataset_type == 'case_series':  # a case series keeps only the cases whose images were picked
+          common_cases = common_cases & set(self.filtered_image_metadata_df['patient_id'])
+          common_pmcids = common_pmcids & set(c.split('_')[0] for c in common_cases)
+
     ### Metadata is split into case_report_citations.json and article_metadata.json
     self.filtered_metadata = [m for m in self.filtered_metadata if m['pmcid'] in common_pmcids]
 
@@ -295,9 +367,9 @@ class MedicalDatasetCreator():
       self.case_df['link'] = self.case_df['pmcid'].apply(lambda x: f"https://www.ncbi.nlm.nih.gov/pmc/articles/{x}/")
       image_counts = pd.DataFrame(self.filtered_image_metadata_df['patient_id'].value_counts()).reset_index().rename({'count': 'amount_of_images', 'patient_id': 'case_id'}, axis = 1)
       self.case_df = pd.merge(self.case_df, image_counts)
-      self.case_df['amount_of_images'].fillna(0, inplace=True)
+      self.case_df['amount_of_images'] = self.case_df['amount_of_images'].fillna(0)
       self.case_df['image_folder'] = self.case_df.apply(lambda x: f"images/{x['case_id'][:4]}/{x['case_id'][:5]}/{x['case_id']}", axis = 1)
-      self.case_df[self.case_df['amount_of_images'] == 0]['image_folder'] = 'None'
+      self.case_df.loc[self.case_df['amount_of_images'] == 0, 'image_folder'] = 'None'
       self.case_df.to_csv(f"{self.directory}/{self.dataset_name}/cases.csv", index = False)
 
     ### The image_metadata.json file is created for image and multimodal dataset, and images are copied to their corresponding paths
@@ -315,6 +387,7 @@ class MedicalDatasetCreator():
       self.filtered_image_metadata_df.rename({'patient_id': 'case_id'}, axis = 1, inplace = True)
 
       self.filtered_image_metadata_df.to_json(f"{self.directory}/{self.dataset_name}/image_metadata.json", orient='records', lines=True)
+      self._ensure_images(self.filtered_image_metadata_df['file'])
       for file_path in self.filtered_image_metadata_df['file_path']:
         new_path = f"{file_path}"
         old_path = f"{self.whole_dataset_path}/{'/'.join(file_path.split('/')[-3:])}"
@@ -322,6 +395,7 @@ class MedicalDatasetCreator():
         shutil.copy2(old_path, new_path)
 
     if self.dataset_type == 'case_series':
+      self._ensure_images(self.filtered_image_metadata_df['file'])
       for idx in range(len(self.filtered_image_metadata_df)):
         file_path = self.filtered_image_metadata_df['file_path'][idx]
         patient_id = self.filtered_image_metadata_df['patient_id'][idx]
@@ -347,7 +421,14 @@ Dataset Information:
     with open(f"{self.directory}/{self.dataset_name}/readme.txt", 'w') as file:
       file.write(readme_string)
 
-    print(f"The {self.dataset_name} was successfully created!")
+    n_images = len(self.filtered_image_metadata_df) if self.dataset_type != 'text' else 0
+    parts = [f"{len(self.filtered_metadata):,} case reports", f"{len(self.case_df):,} clinical cases"]
+    if self.dataset_type != 'text':
+      parts.append(f"{n_images:,} images")
+    print(f"✅ Subset '{self.dataset_name}' ({self.dataset_type}) is ready in {self.directory}/{self.dataset_name}: " + ' · '.join(parts) + '.')
+    if self.matching_images:
+      print(f"ℹ️  {self.matching_images:,} images matched your filters; {n_images:,} were included, picked at random (max_images={n_images}).\n"
+            f"    To include all of them, run create_dataset again with max_images=None.")
 
   def _get_term_matches(self, article_dict, filter_dict):
     '''This method is used to use match keywords or mesh terms to the string lists from the corresponding filters.'''
@@ -459,7 +540,7 @@ Dataset Information:
 
   ### create_image_classification_dataset method
 
-  def create_image_classification_dataset(self, dataset_dict, keep_label_columns = False, filter_column = 'both'):
+  def create_image_classification_dataset(self, dataset_dict, keep_label_columns = False, filter_column = 'both', max_images = 1000):
 
     '''
     This method is used to create a dataset for image classification, by merging different subsets created by using the create_dataset method. As a result, you will get a csv containing image ids together with their paths and their corresponding label.
@@ -472,6 +553,7 @@ Dataset Information:
         - filter_list: filter list that is applied to the subset.
     keep_label_columns (bool): wether to keep the original label columns from the MultiCaRe dataset or not (False by default).
     filter_column (str): label column used for filters, the possible values are 'gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification', or 'both' (by default).
+    max_images (int or None): most images per class (1000 by default, picked at random); None includes all of them.
 
 
     For example, if you want to create a dataset of CT scans with two classes ['female' and 'male'], you should provide this dictionary:
@@ -493,7 +575,7 @@ Dataset Information:
       subset_dict[class_['class']] = dataset_dict['common_filter_list'] + class_['filter_list']
 
     for k in subset_dict.keys():
-      self.create_dataset(dataset_name = f"{dataset_dict['dataset_name']}_{k}", filter_list = subset_dict[k], dataset_type = 'image', image_token = None, label_filter_column = filter_column)
+      self.create_dataset(dataset_name = f"{dataset_dict['dataset_name']}_{k}", filter_list = subset_dict[k], dataset_type = 'image', image_token = None, label_filter_column = filter_column, max_images = max_images)
 
     dfs = []
     for k in subset_dict.keys():
