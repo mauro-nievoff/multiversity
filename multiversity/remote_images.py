@@ -19,7 +19,7 @@ import zlib
 from urllib.parse import quote
 
 import requests
-from tqdm import tqdm
+from tqdm.auto import tqdm
 
 from multiversity.zenodo import ZENODO_API, ZenodoDownloadError, download_file, record_files
 
@@ -194,7 +194,7 @@ class RemoteImages:
 
   def _download_whole_zip(self, key):
     info = self.zips()[key]
-    print(f'{key}: this subset needs most of it, so the whole file is downloaded ({info["size"] / 1e9:.1f} GB).')
+    tqdm.write(f'   📦 {key}: this subset needs a large part of it, so the whole file is downloaded ({info["size"] / 1e9:.1f} GB).')
     path = download_file(self.record_id, info, self.folder)
     shutil.unpack_archive(path, self.folder)
     os.remove(path)
@@ -208,6 +208,7 @@ class RemoteImages:
     for name in missing:
       by_zip.setdefault(self.zip_for(name), []).append(name)
     not_found = []
+    bar = tqdm(total = len(missing), unit = 'image', desc = 'Fetching images')
     for key, names in sorted(by_zip.items()):
       if key not in self.zips():
         not_found += names
@@ -215,14 +216,15 @@ class RemoteImages:
       index = self.index(key)
       entries = [(n, index[n]) for n in names if n in index]
       not_found += [n for n in names if n not in index]
+      bar.update(len(names) - len(entries))
       if not entries:
         continue
       spans = self._spans(entries)
       wanted = sum(s['end'] - s['start'] for s in spans)
       if wanted > self.whole_zip_share * self.zips()[key]['size']:
         self._download_whole_zip(key)
+        bar.update(len(entries))
         continue
-      print(f'{key}: fetching {len(entries)} images in {len(spans)} requests ({wanted / 1e6:.0f} MB, {self.workers} at a time).')
       size = self.zips()[key]['size']
 
       def get_span(span):
@@ -233,9 +235,12 @@ class RemoteImages:
             single = self._get_range(key, offset, min(offset + 30 + (64 << 10) + csize, size) - 1)
             content = self._extract(single, offset, name, offset, csize, ctype, crc)
           self._save(name, content)
+        return len(span['members'])
 
       with ThreadPoolExecutor(max_workers = max(1, self.workers)) as pool:
-        list(tqdm(pool.map(get_span, spans), total = len(spans), desc = key, unit = 'request'))
+        for done in pool.map(get_span, spans):
+          bar.update(done)
+    bar.close()
     if not_found:
-      print(f'{len(not_found)} images are not in this version of the dataset, e.g. {not_found[:3]}')
+      print(f'⚠️ {len(not_found)} images are not in this version of the dataset, e.g. {not_found[:3]}')
     return not_found

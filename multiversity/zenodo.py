@@ -11,7 +11,7 @@ import time
 from urllib.parse import quote
 
 import requests
-from tqdm import tqdm
+from tqdm.auto import tqdm
 
 ZENODO_API = "https://zenodo.org/api/records"
 CONCEPT_RECORD_ID = "10079369"
@@ -42,6 +42,14 @@ def latest_record_id(concept_id=CONCEPT_RECORD_ID):
   return str(_get(f"{ZENODO_API}/{concept_id}").json()["id"])
 
 
+def record_version(record_id):
+  """The version label of a record (e.g. '3.1'), or None."""
+  try:
+    return _get(f"{ZENODO_API}/{record_id}").json().get("metadata", {}).get("version")
+  except ZenodoDownloadError:
+    return None
+
+
 def record_files(record_id):
   """Return [{'key', 'size', 'md5'}] for every file in the record."""
   files = _get(f"{ZENODO_API}/{record_id}").json().get("files", [])
@@ -62,19 +70,30 @@ def md5sum(path, chunk=1 << 20):
   return h.hexdigest()
 
 
-def download_file(record_id, file_info, folder, retries=3):
-  """Download one file to folder, skipping it if an identical copy is already there."""
+def download_file(record_id, file_info, folder, retries=3, bar=None):
+  """Download one file to folder, skipping it if an identical copy is already there.
+  bar: an existing tqdm bar to advance (one bar for several files); without it the file gets its own bar."""
   target = os.path.join(folder, file_info["key"])
   if os.path.exists(target) and file_info["md5"] and md5sum(target) == file_info["md5"]:
+    if bar is not None:
+      bar.update(file_info["size"] or 0)
     return target
   url = f"{ZENODO_API}/{record_id}/files/{quote(file_info['key'])}/content"
   partial = target + ".part"
   for attempt in range(retries):
     response = _get(url, stream=True, timeout=120)
-    with open(partial, "wb") as fh, tqdm(total=file_info["size"], unit="B", unit_scale=True, desc=file_info["key"], leave=False) as bar:
+    own_bar = bar is None
+    progress = tqdm(total=file_info["size"], unit="B", unit_scale=True, desc=file_info["key"], leave=False) if own_bar else bar
+    written = 0
+    with open(partial, "wb") as fh:
       for block in response.iter_content(chunk_size=1 << 20):
         fh.write(block)
-        bar.update(len(block))
+        written += len(block)
+        progress.update(len(block))
+    if own_bar:
+      progress.close()
+    elif not (not file_info["md5"] or md5sum(partial) == file_info["md5"]):
+      progress.update(-written)
     if not file_info["md5"] or md5sum(partial) == file_info["md5"]:
       os.replace(partial, target)
       return target
@@ -89,9 +108,9 @@ def download_record(record_id, folder, unpack_zips=True, skip_zips=False):
   files = record_files(record_id)
   if skip_zips:
     files = [f for f in files if not f["key"].lower().endswith(".zip")]
-  print(f"Downloading {len(files)} files from Zenodo record {record_id}.")
-  for f in files:
-    download_file(record_id, f, folder)
+  with tqdm(total=sum(f["size"] or 0 for f in files), unit="B", unit_scale=True, desc="Downloading") as bar:
+    for f in files:
+      download_file(record_id, f, folder, bar=bar)
   if unpack_zips:
     for f in files:
       if f["key"].lower().endswith(".zip"):

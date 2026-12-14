@@ -139,7 +139,7 @@ def test_data_files_only_download(tmp_path, monkeypatch):
   got = []
   monkeypatch.setattr(zen, 'record_files', lambda rid: [{'key': 'cases.parquet', 'size': 1, 'md5': None},
                                                         {'key': 'PMC1.zip', 'size': 1, 'md5': None}])
-  monkeypatch.setattr(zen, 'download_file', lambda rid, f, folder: got.append(f['key']))
+  monkeypatch.setattr(zen, 'download_file', lambda rid, f, folder, bar=None: got.append(f['key']))
   zen.download_record('1', str(tmp_path), skip_zips=True)
   assert got == ['cases.parquet']
 
