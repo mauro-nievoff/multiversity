@@ -10,8 +10,10 @@
 ## 🚀 Installation
 
 ```bash
-pip install multiversity
+pip install git+https://github.com/mauro-nievoff/multiversity
 ```
+
+> Until version 2.1.5 is on PyPI, please install from GitHub as above: `pip install multiversity` currently gives 2.0.8, which cannot download the dataset from Zenodo (Zenodo no longer serves the whole record as one archive).
 
 ---
 
