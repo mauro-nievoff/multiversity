@@ -628,6 +628,18 @@ Dataset Information:
 
     image_index (int, default 0): index of the image in the created dataset.'''
 
+    if getattr(self, 'filtered_image_metadata_df', None) is None:
+      print("ℹ️ display_example() shows an image from the subset you created, so create one first, for example:\n"
+            "   mdc.create_dataset(dataset_name='brain_mri', filter_list=[{'field': 'label', 'string_list': ['mri', 'head']}])\n"
+            "   mdc.display_example()")
+      return
+    if len(self.filtered_image_metadata_df) == 0:
+      print(f"ℹ️ The subset '{self.dataset_name}' has no images to display. Try other filters, or a 'multimodal' or 'image' dataset.")
+      return
+    if not 0 <= image_index < len(self.filtered_image_metadata_df):
+      print(f"ℹ️ image_index must be between 0 and {len(self.filtered_image_metadata_df) - 1} (the subset has {len(self.filtered_image_metadata_df)} images).")
+      return
+
     image_path = self.filtered_image_metadata_df['file_path'][image_index]
     image_labels = self.filtered_image_metadata_df['gt_labels_for_semisupervised_classification'][image_index] + self.filtered_image_metadata_df['ml_labels_for_supervised_classification'][image_index]
     image_caption = self.filtered_image_metadata_df['caption'][image_index]

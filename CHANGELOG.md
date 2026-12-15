@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.8
+
+### Fixed
+- `display_example()` called before `create_dataset()` raised an `AttributeError`. It now says to create a subset first and shows an example. It also explains when the subset has no images or `image_index` is out of range.
+
 ## 2.1.7
 
 ### Fixed

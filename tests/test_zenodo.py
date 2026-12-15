@@ -172,3 +172,10 @@ def test_403_error_explains_what_to_do():
 def test_remote_images_session_sends_user_agent(tmp_path):
   from multiversity.remote_images import RemoteImages
   assert RemoteImages('1', str(tmp_path)).session.headers['User-Agent'].startswith('multiversity/')
+
+
+def test_display_example_before_create_dataset_explains(capsys):
+  from multiversity.multicare_dataset import MedicalDatasetCreator
+  mdc = MedicalDatasetCreator.__new__(MedicalDatasetCreator)
+  mdc.display_example()
+  assert 'create_dataset' in capsys.readouterr().out
