@@ -13,7 +13,7 @@
 pip install git+https://github.com/mauro-nievoff/multiversity
 ```
 
-> Until version 2.1.5 is on PyPI, please install from GitHub as above: `pip install multiversity` currently gives 2.0.8, which cannot download the dataset from Zenodo (Zenodo no longer serves the whole record as one archive).
+> Until the latest version is on PyPI, please install from GitHub as above: `pip install multiversity` currently gives 2.0.8, which cannot download the dataset from Zenodo (Zenodo no longer serves the whole record as one archive).
 
 ---
 
@@ -57,7 +57,8 @@ filters = [
 mdc.create_dataset(
     dataset_name='brain_tumor_dataset',
     filter_list=filters,
-    dataset_type='multimodal'  # Options: 'multimodal', 'text', 'image', 'case_series'
+    dataset_type='multimodal',  # Options: 'multimodal', 'text', 'image', 'case_series'
+    max_images=1000             # Default: up to 1,000 images, picked at random. None includes all of them.
 )
 ```
 
