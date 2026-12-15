@@ -20,6 +20,7 @@ from collections import Counter
 import sys
 import pyarrow as pa
 from multiversity import _pubmed
+from multiversity._http import HEADERS
 import pyarrow.parquet as pq
 import cv2
 try:
@@ -42,7 +43,7 @@ def _http_get(url, timeout = 60, retries = 3):
   '''GET with a timeout and retries. After repeated network errors it returns an empty response with status 599, which callers treat as an API error.'''
   for attempt in range(retries):
     try:
-      response = requests.get(url, timeout = timeout)
+      response = requests.get(url, timeout = timeout, headers = HEADERS)
       if response.status_code < 500 and response.status_code != 429:
         return response
     except requests.RequestException:

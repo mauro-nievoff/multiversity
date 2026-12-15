@@ -22,6 +22,7 @@ import requests
 from tqdm.auto import tqdm
 
 from multiversity.zenodo import ZENODO_API, ZenodoDownloadError, download_file, record_files
+from multiversity._http import new_session
 
 LOCAL_HEADER = struct.Struct('<IHHHHHIIIHH')  # 30 bytes
 LOCAL_HEADER_SIGNATURE = 0x04034b50
@@ -85,7 +86,7 @@ class RemoteImages:
     if self._shared_session is not None:
       return self._shared_session
     if not hasattr(self._local, 'session'):
-      self._local.session = requests.Session()
+      self._local.session = new_session()
     return self._local.session
 
   def _url(self, key):
