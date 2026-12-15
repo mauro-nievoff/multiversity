@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.7
+
+### Fixed
+- **Zenodo answered 403 Forbidden** to every download (seen from Google Colab in December 2026): it now refuses requests that use the default `python-requests` User-Agent. All requests from the library (Zenodo downloads, image fetches, maintainer uploads, and the PubMed/PMC calls) now send `multiversity/<version> (+https://github.com/mauro-nievoff/multiversity)`. If Zenodo still refuses, the error says to retry later and to update the library.
+
 ## 2.1.6
 
 ### Changed

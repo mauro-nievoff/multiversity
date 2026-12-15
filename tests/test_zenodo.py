@@ -37,7 +37,9 @@ def fake_zenodo(files, archive_status=403, corrupt_once=None):
   record = {'id': 20416562, 'files': [{'key': k, 'size': len(v), 'checksum': 'md5:' + hashlib.md5(v).hexdigest()} for k, v in files.items()]}
   served = set()
 
-  def get(url, stream=False, timeout=None):
+  def get(url, stream=False, timeout=None, headers=None):
+    if not (headers or {}).get('User-Agent', '').startswith('multiversity/'):
+      return FakeResponse(403)  # like Zenodo since Dec 2026
     if url.endswith('/files-archive'):
       return FakeResponse(archive_status)
     if url.endswith('/api/records/20416562') or url.endswith('/api/records/10079369'):
@@ -145,3 +147,28 @@ def test_checksum_mismatch_after_upload_raises(tmp_path):
   with mock.patch.object(zen.requests, 'Session', return_value=session):
     with pytest.raises(zen.ZenodoDownloadError, match='does not match'):
       zen.create_new_version_draft('T', '5', str(tmp_path), ['captions_and_labels.csv'], '3.1', '2026-12-14')
+
+
+def test_requests_send_multiversity_user_agent():
+  # Zenodo answers 403 to the default python-requests User-Agent (Dec 2026).
+  seen = []
+  def get(url, **kw):
+    seen.append(kw.get('headers', {}).get('User-Agent', ''))
+    return FakeResponse(200, {'id': 25170474})
+  with mock.patch.object(zen.requests, 'get', side_effect=get):
+    zen.latest_record_id()
+  assert seen and seen[0].startswith('multiversity/')
+
+
+def test_403_error_explains_what_to_do():
+  with mock.patch.object(zen.requests, 'get', return_value=FakeResponse(403)), mock.patch.object(zen.time, 'sleep'):
+    try:
+      zen.latest_record_id()
+      assert False
+    except zen.ZenodoDownloadError as e:
+      assert 'try again later' in str(e) and 'pip install -U' in str(e)
+
+
+def test_remote_images_session_sends_user_agent(tmp_path):
+  from multiversity.remote_images import RemoteImages
+  assert RemoteImages('1', str(tmp_path)).session.headers['User-Agent'].startswith('multiversity/')

@@ -13,6 +13,8 @@ from urllib.parse import quote
 import requests
 from tqdm.auto import tqdm
 
+from multiversity._http import HEADERS, new_session
+
 ZENODO_API = "https://zenodo.org/api/records"
 CONCEPT_RECORD_ID = "10079369"
 
@@ -25,10 +27,13 @@ def _get(url, stream=False, timeout=60, retries=3):
   last_error = None
   for attempt in range(retries):
     try:
-      response = requests.get(url, stream=stream, timeout=timeout)
+      response = requests.get(url, stream=stream, timeout=timeout, headers=HEADERS)
       if response.status_code == 200:
         return response
       last_error = f"HTTP {response.status_code} for {url}"
+      if response.status_code == 403:
+        last_error += (". Zenodo refused the request. If this keeps happening, try again later, and make sure"
+                       " multiversity is up to date: pip install -U git+https://github.com/mauro-nievoff/multiversity")
       if response.status_code in (401, 403, 404):
         break  # retrying will not help
     except requests.RequestException as e:
@@ -137,7 +142,7 @@ def create_new_version_draft(token, record_id, upload_dir, files_to_replace, ver
   Returns the draft's web address, where it can be reviewed and published by hand.
   token needs the deposit:write and deposit:actions scopes.
   """
-  session = requests.Session()
+  session = new_session()
   session.headers.update({"Authorization": f"Bearer {token}", "Accept": "application/json"})
 
   draft = _check(session.post(f"{ZENODO_API}/{record_id}/versions", timeout=120), "Creating the new version").json()
