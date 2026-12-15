@@ -73,7 +73,7 @@ NEW = [('PMC13000001', 2026), ('PMC13000002', 2026), ('PMC13000003', 2026)]
 
 def fake_download(mc, include_duplicate=True):
   """What download_dataset leaves behind: new parquet files, new JPGs in PMCn/PMCnm/, and self.caption_df."""
-  def _run(start_year, end_year, previous_pmcid_list, remove_temp_files):
+  def _run(start_year, end_year, previous_pmcid_list, remove_temp_files, **kwargs):
     main = mc.main_folder
     mc.crd = mock.Mock(main_folder=main)
     downloaded = [article(p, y) for p, y in NEW] + ([article('PMC12345678', 2025)] if include_duplicate else [])
@@ -95,6 +95,7 @@ def fake_download(mc, include_duplicate=True):
       row['gt_labels_for_semisupervised_classification'] = []
       rows.append(row)
     mc.caption_df = pd.DataFrame(rows)
+    return True
   return _run
 
 

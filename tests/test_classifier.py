@@ -110,3 +110,11 @@ def test_predictions_saved_only_in_the_csv_are_kept(tmp_path, monkeypatch):
                                 open(cmd[5], 'w'))))
   creator.classify_medical_images()
   assert runs == [['PMC1_2_1_1.jpg']]
+
+
+def test_checkpoint_with_a_line_cut_by_a_crash_is_still_read(tmp_path):
+  from multiversity.multicare_creator import _read_jsonl_df
+  path = tmp_path / 'classifier_predictions.jsonl'
+  path.write_text('{"file": "a.webp", "image_type": "radiology"}\n{"file": "b.we')
+  df = _read_jsonl_df(str(path))
+  assert list(df['file']) == ['a.webp']
