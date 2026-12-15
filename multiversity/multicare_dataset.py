@@ -133,7 +133,14 @@ class MedicalDatasetCreator():
     '''Fetch from Zenodo the images of file_names that are not in the local copy yet (only those).'''
     missing = [f for f in dict.fromkeys(file_names) if not os.path.exists(os.path.join(self.whole_dataset_path, f[:4], f[:5], f))]
     if missing:
-      print(f"🖼️  Fetching {len(missing):,} images from Zenodo (only the ones this subset needs)...")
+      if getattr(self, 'matching_images', None):  # the subset was capped at max_images
+        cap = len(self.filtered_image_metadata_df)
+        which = "the default amount, max_images=1000" if cap == 1000 else f"max_images={cap}"
+        print(f"🖼️  Fetching {len(missing):,} images from Zenodo ({which}; {self.matching_images:,} images match your filters).\n"
+              f"    If you want a different number of images, run create_dataset again with max_images=N, or max_images=None to get all of them.")
+        self._cap_hint_shown = True
+      else:
+        print(f"🖼️  Fetching {len(missing):,} images from Zenodo...")
       self._remote_images().fetch(missing)
 
   def download_all_images(self):
@@ -329,6 +336,7 @@ class MedicalDatasetCreator():
 
     ### Images are capped at max_images (picked at random, with a fixed seed so the same filters give the same subset)
     self.matching_images = None
+    self._cap_hint_shown = False
     if self.dataset_type in ['image', 'multimodal', 'case_series']:
       keep = self.filtered_image_metadata_df['patient_id'].apply(lambda x: x.split('_')[0]).isin(common_pmcids) & self.filtered_image_metadata_df['patient_id'].isin(common_cases)
       self.filtered_image_metadata_df = self.filtered_image_metadata_df[keep].reset_index(drop = True)
@@ -426,7 +434,7 @@ Dataset Information:
     if self.dataset_type != 'text':
       parts.append(f"{n_images:,} images")
     print(f"✅ Subset '{self.dataset_name}' ({self.dataset_type}) is ready in {self.directory}/{self.dataset_name}: " + ' · '.join(parts) + '.')
-    if self.matching_images:
+    if self.matching_images and not getattr(self, '_cap_hint_shown', False):  # images were already local, so the fetch message did not explain the cap
       print(f"ℹ️  {self.matching_images:,} images matched your filters; {n_images:,} were included, picked at random (max_images={n_images}).\n"
             f"    To include all of them, run create_dataset again with max_images=None.")
 
