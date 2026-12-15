@@ -3,7 +3,8 @@
 ## 2.1.9
 
 ### Changed
-- When a subset is capped at `max_images`, the image-fetching message says so (default 1000, and how many images match the filters) and how to get a different number (`max_images=N`) or all of them (`max_images=None`), before the download starts. The note at the end is only shown when no images had to be fetched.
+- **`max_images` now defaults to 200** (was 1,000), so a first subset is ready sooner. `max_images=N` sets another number, and `max_images=None` includes every matching image.
+- When a subset is capped at `max_images`, the image-fetching message says so before the download starts, with how many images match the filters and how to get a different number (`max_images=N`) or all of them (`max_images=None`). The note at the end is only shown when no images had to be fetched.
 
 ## 2.1.8
 

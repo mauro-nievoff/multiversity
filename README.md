@@ -58,7 +58,7 @@ mdc.create_dataset(
     dataset_name='brain_tumor_dataset',
     filter_list=filters,
     dataset_type='multimodal',  # Options: 'multimodal', 'text', 'image', 'case_series'
-    max_images=1000             # Default: up to 1,000 images, picked at random. None includes all of them.
+    max_images=200              # Default: up to 200 images, picked at random. None includes all of them.
 )
 ```
 
