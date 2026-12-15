@@ -13,6 +13,8 @@ import io
 from multiversity.zenodo import download_record, latest_record_id, record_version
 from multiversity.remote_images import RemoteImages
 
+DEFAULT_MAX_IMAGES = 200  # images per subset unless create_dataset is given max_images (None = all)
+
 class MedicalDatasetCreator():
 
   def __init__(self, directory = 'MultiCaRe', master_dataset_path = '', version_id = '10079369', images = 'on_demand'):
@@ -133,7 +135,14 @@ class MedicalDatasetCreator():
     '''Fetch from Zenodo the images of file_names that are not in the local copy yet (only those).'''
     missing = [f for f in dict.fromkeys(file_names) if not os.path.exists(os.path.join(self.whole_dataset_path, f[:4], f[:5], f))]
     if missing:
-      print(f"🖼️  Fetching {len(missing):,} images from Zenodo (only the ones this subset needs)...")
+      if getattr(self, 'matching_images', None):  # the subset was capped at max_images
+        cap = len(self.filtered_image_metadata_df)
+        which = "the default amount" if cap == DEFAULT_MAX_IMAGES else f"max_images={cap}"
+        print(f"🖼️  Fetching {len(missing):,} images from Zenodo ({which}).\n"
+              f"    {self.matching_images:,} images match your filters. If you want a different number of images, run create_dataset again with max_images=N, or max_images=None to get all of them.")
+        self._cap_hint_shown = True
+      else:
+        print(f"🖼️  Fetching {len(missing):,} images from Zenodo...")
       self._remote_images().fetch(missing)
 
   def download_all_images(self):
@@ -142,7 +151,7 @@ class MedicalDatasetCreator():
 
   ### create_dataset method
 
-  def create_dataset(self, dataset_name, filter_list, dataset_type = 'multimodal', image_token = None, label_filter_column = 'both', max_images = 1000):
+  def create_dataset(self, dataset_name, filter_list, dataset_type = 'multimodal', image_token = None, label_filter_column = 'both', max_images = DEFAULT_MAX_IMAGES):
 
     '''The create_dataset method is used to create a customized subset from the MultiCaRe Dataset.
 
@@ -161,7 +170,7 @@ class MedicalDatasetCreator():
       - case_series: The dataset contains a folder with images (there is one folder per patient), and a csv file with cases including case_id, pmcid, case_text, age, gender, link to the case report article, amount_of_images for the specific case, and image_folder.
     - image_token (str): the token used to replace figure references mentioned in case text (e.g. if it is set to <image_token>, 'there is a mass in Figure 1' will become 'there is a mass in <image_token>'). If None (default value), the corresponding image file name is used as an image token.
     - label_filter_column (str): label column used for filters, the possible values are 'gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification', or 'both' (by default).
-    - max_images (int or None): most images in an image, multimodal or case_series subset (1000 by default). When more images match the filters, this many are picked at random (always the same ones for the same filters). Use None to include all of them.
+    - max_images (int or None): most images in an image, multimodal or case_series subset (200 by default). When more images match the filters, this many are picked at random (always the same ones for the same filters). Use None to include all of them.
 
     Before creating any filter, you can check the parameters with possible values: year_list, license_list, keyword_list, mesh_term_list, age_list, gender_list and image_label_list.
     For example, you can get all the possible keywords present in the whole dataset by using the code below.
@@ -329,6 +338,7 @@ class MedicalDatasetCreator():
 
     ### Images are capped at max_images (picked at random, with a fixed seed so the same filters give the same subset)
     self.matching_images = None
+    self._cap_hint_shown = False
     if self.dataset_type in ['image', 'multimodal', 'case_series']:
       keep = self.filtered_image_metadata_df['patient_id'].apply(lambda x: x.split('_')[0]).isin(common_pmcids) & self.filtered_image_metadata_df['patient_id'].isin(common_cases)
       self.filtered_image_metadata_df = self.filtered_image_metadata_df[keep].reset_index(drop = True)
@@ -426,7 +436,7 @@ Dataset Information:
     if self.dataset_type != 'text':
       parts.append(f"{n_images:,} images")
     print(f"✅ Subset '{self.dataset_name}' ({self.dataset_type}) is ready in {self.directory}/{self.dataset_name}: " + ' · '.join(parts) + '.')
-    if self.matching_images:
+    if self.matching_images and not getattr(self, '_cap_hint_shown', False):  # images were already local, so the fetch message did not explain the cap
       print(f"ℹ️  {self.matching_images:,} images matched your filters; {n_images:,} were included, picked at random (max_images={n_images}).\n"
             f"    To include all of them, run create_dataset again with max_images=None.")
 
@@ -540,7 +550,7 @@ Dataset Information:
 
   ### create_image_classification_dataset method
 
-  def create_image_classification_dataset(self, dataset_dict, keep_label_columns = False, filter_column = 'both', max_images = 1000):
+  def create_image_classification_dataset(self, dataset_dict, keep_label_columns = False, filter_column = 'both', max_images = DEFAULT_MAX_IMAGES):
 
     '''
     This method is used to create a dataset for image classification, by merging different subsets created by using the create_dataset method. As a result, you will get a csv containing image ids together with their paths and their corresponding label.
@@ -553,7 +563,7 @@ Dataset Information:
         - filter_list: filter list that is applied to the subset.
     keep_label_columns (bool): wether to keep the original label columns from the MultiCaRe dataset or not (False by default).
     filter_column (str): label column used for filters, the possible values are 'gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification', or 'both' (by default).
-    max_images (int or None): most images per class (1000 by default, picked at random); None includes all of them.
+    max_images (int or None): most images per class (200 by default, picked at random); None includes all of them.
 
 
     For example, if you want to create a dataset of CT scans with two classes ['female' and 'male'], you should provide this dictionary:
