@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.2.0
+
+### Added
+- **Backfill of earlier years** (`multiversity.backfill.BackfillDownloader`, notebook `notebooks/backfill_multicare_dataset.ipynb`). Adds the case reports of a range of years that a previous version missed, in two phases that can be stopped and resumed at any time:
+  - Phase 1 (texts, CPU): PubMed IDs per year with the month/day splitting; PubMed records read 200 per request (instead of one request per ID), which gives the PMC ID and the metadata, so IDs without a PMC version and articles already in the dataset are never downloaded; then the full texts, one article at a time, each saved to Drive as one JSON line as soon as it is processed. Requests stay sequential.
+  - Phase 2 (images and release): `update_dataset(prebuilt_case_reports=..., stop_after='images', image_checkpoint_dir=...)` downloads the images on a CPU runtime and zips each finished part (1 of 100) to Drive; on a GPU runtime the parts are restored, the images classified (predictions saved to Drive after every batch), and the result merged with the previous version as in a regular update.
+- `CaseReportDownloader._process_article`: the processing of one article, shared by updates and backfills, so both give exactly the same output.
+
+### Changed
+- The images of the processed splits are hard-linked into the PMC folders instead of copied (no extra disk space).
+
+### Fixed
+- Splitting the image work into parts failed with newer numpy/pandas (`np.array_split` on a DataFrame returns plain arrays); it now splits by row positions, which gives the same parts.
+- A classifier checkpoint whose last line was cut by a crash could not be read; that line is now skipped.
+
 ## 2.1.9
 
 ### Changed

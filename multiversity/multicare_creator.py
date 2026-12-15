@@ -7,6 +7,7 @@ import os
 from tqdm import tqdm
 import warnings
 import shutil
+import zipfile
 import importlib.resources as pkg_resources
 import random
 import pandas as pd
@@ -54,6 +55,19 @@ def _http_get(url, timeout = 60, retries = 3):
   failed._content = b''
   failed.url = url
   return failed
+
+def _read_jsonl_df(path):
+  '''Reads a JSON-lines checkpoint into a DataFrame, skipping a last line cut short by a crash.'''
+  rows = []
+  with open(path) as fh:
+    for line in fh:
+      line = line.strip()
+      if line:
+        try:
+          rows.append(json.loads(line))
+        except json.JSONDecodeError:
+          continue
+  return pd.DataFrame(rows)
 
 def _gpu_available():
   try:
@@ -188,7 +202,8 @@ class MulticareCreator():
 
   ########### Dataset Creation ###########
 
-  def download_dataset(self, start_year = '1990', end_year = '2030', previous_pmcid_list = [], remove_temp_files = True):
+  def download_dataset(self, start_year = '1990', end_year = '2030', previous_pmcid_list = [], remove_temp_files = True,
+                       prebuilt_case_reports = None, stop_after = None, image_checkpoint_dir = None):
     '''
     Main method used for dataset creation after class instantiation.
 
@@ -196,14 +211,26 @@ class MulticareCreator():
     end_year (str, 2030 by default): End year of the search.
     previous_pmcid_list (list, [] by default): List of the pmcids of the previous version of the dataset (param used for dataset update).
     remove_temp_files (bool, True by default): Wether to remove temporary files or not.
+    prebuilt_case_reports (str, optional): path to a case_report_dataset.json made beforehand (e.g. by multiversity.backfill);
+      the PubMed search and the text download are then skipped.
+    stop_after (str, optional): 'images' stops once the images are downloaded and processed (before labeling and
+      classification), e.g. to switch to a GPU runtime. Returns False when it stops early, True when it finishes.
+    image_checkpoint_dir (str, optional): folder (e.g. on Google Drive) where each finished image split is saved as a zip,
+      and restored from on a new machine, so the image download resumes after a disconnection or a runtime change.
     '''
 
     self.start_year = start_year
     self.end_year = end_year
 
-    # Case reports are downloaded
-    self.crd = CaseReportDownloader(self.email, self.api_key, self.main_folder, self.delete_previous_data, self.max_report_amount, self.search, self.start_year, self.end_year, self.data_split, self.license_types)
-    self.crd.create_dataset()
+    # Case reports are downloaded (or taken from a file made beforehand)
+    if prebuilt_case_reports:
+      if os.path.abspath(prebuilt_case_reports) != os.path.abspath(self.case_report_json_path):
+        shutil.copy2(prebuilt_case_reports, self.case_report_json_path)
+      self.crd = _PrebuiltCaseReports(self.main_folder, self.case_report_json_path)
+      print(f'{len(self.crd.dataset)} case reports were taken from {prebuilt_case_reports}.')
+    else:
+      self.crd = CaseReportDownloader(self.email, self.api_key, self.main_folder, self.delete_previous_data, self.max_report_amount, self.search, self.start_year, self.end_year, self.data_split, self.license_types)
+      self.crd.create_dataset()
 
     if previous_pmcid_list:
       self._filter_duplicated_case_reports(previous_pmcid_list)
@@ -215,8 +242,13 @@ class MulticareCreator():
     self.cp.label_dataset.to_csv(self.caption_df_path, index = False)
 
     # Images are downloaded and preprocessed
+    if image_checkpoint_dir:
+      self._restore_image_chunks(image_checkpoint_dir)
     self.ip = ImagePreprocessor(self.caption_df_path, self.images_folder, self.new_dataset, self.gaussian_n, self.low_canny, self.high_canny, self.edge_minimum, self.min_size, self.cropping_iterations, self.image_data_split)
-    self.ip.create_image_dataset()
+    self.ip.create_image_dataset(on_split_done = (lambda folder: self._save_image_chunk(folder, image_checkpoint_dir)) if image_checkpoint_dir else None)
+    if stop_after == 'images':
+      print('The images are ready. Stopping here as requested (stop_after="images").')
+      return False
 
     # Files are reorganized and their contents are completed
     self._manage_dataset_files()
@@ -237,6 +269,49 @@ class MulticareCreator():
     if remove_temp_files:
       self._remove_temporary_files()
     print('The dataset was successfully created!')
+    return True
+
+  def _save_image_chunk(self, split_folder, checkpoint_dir):
+
+    '''Saves a finished image split (its processed images and progress) as one zip in checkpoint_dir.'''
+
+    os.makedirs(checkpoint_dir, exist_ok = True)
+    name = os.path.basename(split_folder.rstrip('/'))
+    target = os.path.join(checkpoint_dir, f'{name}.zip')
+    if os.path.exists(target):
+      return
+    local_zip = os.path.join(self.main_folder, f'.{name}.zip')
+    with zipfile.ZipFile(local_zip, 'w', zipfile.ZIP_STORED) as zf:  # images are already compressed
+      for root, _, files in os.walk(split_folder):
+        for f in files:
+          path = os.path.join(root, f)
+          zf.write(path, os.path.relpath(path, os.path.dirname(split_folder.rstrip('/'))))
+    shutil.copy2(local_zip, target + '.tmp')
+    os.replace(target + '.tmp', target)  # a zip on the checkpoint folder is always complete
+    os.remove(local_zip)
+
+  def _restore_image_chunks(self, checkpoint_dir):
+
+    '''Unzips the image splits saved in checkpoint_dir that are not on this machine yet (e.g. after a runtime change).'''
+
+    if not os.path.isdir(checkpoint_dir):
+      return
+    split_root = os.path.join(self.images_folder, 'data_splits')
+    chunks = sorted(f for f in os.listdir(checkpoint_dir) if f.endswith('.zip'))
+    restored = 0
+    for chunk in chunks:
+      name = chunk[:-4]
+      if os.path.exists(os.path.join(split_root, name, '.done')):
+        continue
+      local_zip = os.path.join(self.main_folder, f'.{chunk}')
+      shutil.copy2(os.path.join(checkpoint_dir, chunk), local_zip)  # one large copy is much faster than many small files
+      shutil.rmtree(os.path.join(split_root, name), ignore_errors = True)
+      with zipfile.ZipFile(local_zip) as zf:
+        zf.extractall(split_root)
+      os.remove(local_zip)
+      restored += 1
+    if chunks:
+      print(f'Image checkpoints: {len(chunks)} finished splits on {checkpoint_dir}, {restored} restored to this machine.')
 
   ### Auxiliary methods
 
@@ -259,7 +334,7 @@ class MulticareCreator():
       return
     old = old[old['ml_labels_for_supervised_classification'].notna()]
     if os.path.exists(checkpoint_path):
-      done = set(pd.read_json(checkpoint_path, lines = True).get('file', pd.Series(dtype = str)))
+      done = set(_read_jsonl_df(checkpoint_path).get('file', pd.Series(dtype = str)))
       old = old[~old['file'].isin(done)]
     if old.empty:
       return
@@ -321,7 +396,10 @@ class MulticareCreator():
         source_file_path = os.path.join(split_path, file_)
         destination_file_path = os.path.join(self.main_folder, file_[:4], file_[:5], file_)
         if not os.path.exists(destination_file_path):
-         shutil.copy(source_file_path, destination_file_path)
+          try:
+            os.link(source_file_path, destination_file_path)  # no extra disk space; the split copy is deleted at the end
+          except OSError:
+            shutil.copy(source_file_path, destination_file_path)
 
   def _filter_images_dataset_by_download_status(self):
 
@@ -676,7 +754,7 @@ class MulticareCreator():
     # Predictions are saved after every batch, so a restarted run continues where it stopped.
     checkpoint_path = os.path.join(self.main_folder, 'classifier_predictions.jsonl')
     if os.path.exists(checkpoint_path):
-      done = pd.read_json(checkpoint_path, lines = True)
+      done = _read_jsonl_df(checkpoint_path)
       if len(done):
         done = done.drop_duplicates('file', keep = 'last')
         done = done[[c for c in ['file'] + ml_cols if c in done.columns]]
@@ -777,12 +855,14 @@ class MulticareCreator():
 
   ########### Dataset Update ###########
 
-  def update_dataset(self, previous_version_directory = '', negative_year_correction = -1, classify_in_subprocess = True):
+  def update_dataset(self, previous_version_directory = '', negative_year_correction = -1, classify_in_subprocess = True,
+                     prebuilt_case_reports = None, stop_after = None, image_checkpoint_dir = None):
 
     '''Method used to update the dataset, based on a previous version. If a previous version directory is not provided, the lastest version available on Zenodo will be downloaded and it will be considered to be the previous version.
     previous_version_directory (str): path to the directory containing the previous version of the dataset (unzipped, with PMC1/ ... PMC9/ image folders). If an empty string is provided (default value), the latest version is downloaded from Zenodo.
     negative_year_correction (int): number of years to go back from the latest publication year in the previous version (-1 by default). Going back one year catches articles that were added to PMC after the previous update; articles already in the dataset are removed afterwards.
     classify_in_subprocess (bool): run the image classifier in separate processes, one batch at a time, so that memory is released after each batch (True by default; needed in Colab).
+    prebuilt_case_reports, stop_after, image_checkpoint_dir: see download_dataset (used for a backfill of earlier years).
 
     The output has exactly the same files, columns and folder layout as the previous version: previous rows and images are kept unchanged (same file_id), and only new rows are appended.
     '''
@@ -799,10 +879,16 @@ class MulticareCreator():
     self.start_year = str(int(sorted(self.mdc.year_list)[-1]) + negative_year_correction)
     self.end_year = str(int(datetime.now().date().strftime("%Y")) + 1)
     self.classify_in_subprocess = classify_in_subprocess
-    print(f'Previous version: {len(self.pmcid_list)} articles. Searching PubMed from {self.start_year} to {self.end_year}.')
+    if prebuilt_case_reports:
+      print(f'Previous version: {len(self.pmcid_list)} articles. New articles come from {prebuilt_case_reports}.')
+    else:
+      print(f'Previous version: {len(self.pmcid_list)} articles. Searching PubMed from {self.start_year} to {self.end_year}.')
 
     # The new data is downloaded
-    self.download_dataset(start_year = self.start_year, end_year = self.end_year, previous_pmcid_list = self.pmcid_list, remove_temp_files = True)
+    finished = self.download_dataset(start_year = self.start_year, end_year = self.end_year, previous_pmcid_list = self.pmcid_list, remove_temp_files = True,
+                                     prebuilt_case_reports = prebuilt_case_reports, stop_after = stop_after, image_checkpoint_dir = image_checkpoint_dir)
+    if not finished:
+      return False
 
     # Files are updated
     self._update_parquet_files()
@@ -848,6 +934,7 @@ class MulticareCreator():
     if os.path.exists(f'{self.previous_version_directory}/data_dictionary.csv'):
       shutil.copy2(f'{self.previous_version_directory}/data_dictionary.csv', f'{self.main_folder}/data_dictionary.csv')
     print(f'Update finished: {len(previous_caption_df)} previous images + {len(new_caption_df)} new images = {len(self.caption_df)}.')
+    return True
 
   ### Auxiliary Methods
 
@@ -939,6 +1026,15 @@ class MulticareCreator():
     if value is None or (isinstance(value, float) and np.isnan(value)):
       return '[]'
     return str(value)
+
+class _PrebuiltCaseReports():
+
+  '''Stands in for CaseReportDownloader when the case reports were downloaded beforehand (case_report_dataset.json).'''
+
+  def __init__(self, main_folder, case_report_json_path):
+    self.main_folder = main_folder
+    with open(case_report_json_path) as f:
+      self.dataset = json.load(f)
 
   ########### CaseReportDownloader Class ###########
 
@@ -1097,55 +1193,10 @@ class CaseReportDownloader():
         break
       else:
         id_mapping = self._get_id_mapping(pmid)
-        pmcid = 'x'
-        if 'pmcid' in id_mapping.keys():
-          pmcid = id_mapping['pmcid']
-
-        metadata = None
-        case_report = None
-        status_string = 'ok'
-        outcome_json = {'pmcid': pmcid}
-
-        if pmcid != 'x':
-          try:
-            metadata = self._get_article_metadata(id_mapping)
-          except:
-            status_string = 'er'
-
-          if metadata:
-            try:
-              cr = self._get_case_report(pmcid)
-              if cr:
-                case_report = cr
-              else:
-                status_string = 'er'
-            except:
-              status_string = 'er'
-
-            if case_report:
-              outcome_json = self._combine_jsons(metadata, case_report)
-              if outcome_json['article_metadata']['case_amount'] == 0:
-                status_string = 'empty'
-              else:
-                self._extract_demographics(outcome_json)
-                for c in outcome_json['cases']:
-                  c['figs_in_text'] = self._get_fig_numbers(c['case_text'])
-                self._assign_images(outcome_json)
-                for c in outcome_json['cases']:
-                  for l in c['case_image_list']:
-                    l['image_id']  = f"{c['case_id']}_{l['file']}"
-                  self._assign_text_references(c)
-                outcome_json.pop('captions')
-                for c in outcome_json['cases']:
-                  if 'figs_in_text' in c.keys():
-                    c.pop('figs_in_text')
-                  for l in c['case_image_list']:
-                    if 'caption_order' in l.keys():
-                      l.pop('caption_order')
-                case_report_amount += 1
-        else:
-          status_string = 'er'
-
+        status_string, outcome_json = self._process_article(pmid, id_mapping)
+        if status_string == 'ok':
+          case_report_amount += 1
+        pmcid = id_mapping.get('pmcid', 'x')
         if status_string == 'ok':
           json_folder = f"{partial_data_folder}/dataset_jsons"
         else:
@@ -1154,6 +1205,60 @@ class CaseReportDownloader():
         file_path = f"{json_folder}/{pmcid}_{pmid}_{status_string}.json"
         with open(file_path, 'w') as f:
           json.dump(outcome_json, f)
+
+  def _process_article(self, pmid, id_mapping, metadata = None):
+
+    '''Downloads and processes one article. Returns (status, outcome_json), where status is 'ok', 'er' (no PMC version,
+    an API error or a license that is not accepted) or 'empty' (the article has no cases).
+    metadata: the article_metadata dict if it was already read (e.g. from a batch of PubMed records); otherwise it is read here.'''
+
+    pmcid = id_mapping.get('pmcid', 'x')
+    case_report = None
+    status_string = 'ok'
+    outcome_json = {'pmcid': pmcid}
+
+    if pmcid == 'x':
+      return 'er', outcome_json
+
+    if metadata is None:
+      try:
+        metadata = self._get_article_metadata(id_mapping)
+      except:
+        status_string = 'er'
+
+    if metadata:
+      try:
+        cr = self._get_case_report(pmcid)
+        if cr:
+          case_report = cr
+        else:
+          status_string = 'er'
+      except:
+        status_string = 'er'
+
+      if case_report:
+        outcome_json = self._combine_jsons(metadata, case_report)
+        if outcome_json['article_metadata']['case_amount'] == 0:
+          status_string = 'empty'
+        else:
+          self._extract_demographics(outcome_json)
+          for c in outcome_json['cases']:
+            c['figs_in_text'] = self._get_fig_numbers(c['case_text'])
+          self._assign_images(outcome_json)
+          for c in outcome_json['cases']:
+            for l in c['case_image_list']:
+              l['image_id']  = f"{c['case_id']}_{l['file']}"
+            self._assign_text_references(c)
+          outcome_json.pop('captions')
+          for c in outcome_json['cases']:
+            if 'figs_in_text' in c.keys():
+              c.pop('figs_in_text')
+            for l in c['case_image_list']:
+              if 'caption_order' in l.keys():
+                l.pop('caption_order')
+    else:
+      status_string = 'er'
+    return status_string, outcome_json
 
   ### Auxiliary Methods
 
@@ -2200,7 +2305,9 @@ class ImagePreprocessor():
     self.caption_df = pd.read_csv(self.input_csv_path)
     self.caption_df['pmcid'] = self.caption_df['file'].apply(lambda x: x.split('_')[0])
 
-    self.caption_df_split = np.array_split(self.caption_df.groupby('pmcid').agg(list), self.data_split)
+    grouped = self.caption_df.groupby('pmcid').agg(list)
+    # Split by row positions: the same parts np.array_split(DataFrame) gave, which newer numpy/pandas return as plain arrays.
+    self.caption_df_split = [grouped.iloc[idx] for idx in np.array_split(np.arange(len(grouped)), self.data_split)]
     for i, df_split in enumerate(self.caption_df_split):
       df_split_path = f"{self.partial_data_folders[i]}/labeled_images.csv"
       if not os.path.exists(df_split_path):
@@ -2214,16 +2321,22 @@ class ImagePreprocessor():
     self.min_size = min_size
     self.cropping_iterations = cropping_iterations
 
-  def create_image_dataset(self):
+  def create_image_dataset(self, on_split_done = None):
 
     '''
-    Method used to create the image dataset.
+    Method used to create the image dataset. Finished splits are marked with a .done file and skipped when the process runs again.
+    on_split_done (callable, optional): called with the split folder each time a split is finished (e.g. to save it to Drive).
     '''
 
     print("Creating image dataset.")
     for i, folder in enumerate(self.partial_data_folders):
+      if os.path.exists(f"{folder}/.done"):
+        continue
       print(f"Batch {i+1} out of {len(self.partial_data_folders)}.")
       self._run_image_processing(folder)
+      open(f"{folder}/.done", 'w').close()
+      if on_split_done:
+        on_split_done(folder)
 
   ##### Methods for Data Preprocessing Methods
 

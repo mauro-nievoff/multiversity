@@ -1,0 +1,202 @@
+import json
+import os
+import zipfile
+from unittest import mock
+
+import pytest
+
+import multiversity.backfill as bf
+from multiversity.multicare_creator import MulticareCreator, ImagePreprocessor
+
+
+class FakeId(str):
+  def __new__(cls, value, id_type):
+    obj = super().__new__(cls, value)
+    obj.attributes = {'IdType': id_type}
+    return obj
+
+
+def pubmed_article(pmid, pmcid=None):
+  ids = [FakeId(pmid, 'pubmed')] + ([FakeId(pmcid, 'pmc')] if pmcid else [])
+  return {'MedlineCitation': {'PMID': pmid}, 'PubmedData': {'ArticleIdList': ids}}
+
+
+# PMIDs per year; PMC ids: odd PMIDs have none, PMID 104 is already in the previous version
+YEARS = {2005: ['101', '102', '103'], 2006: ['104', '105', '106', '107', '108']}
+PMC = {'102': 'PMC2', '104': 'PMC_OLD', '106': 'PMC6', '108': 'PMC8'}
+
+
+@pytest.fixture
+def downloader(tmp_path, monkeypatch):
+  monkeypatch.setattr(bf, '_pubmed', mock.Mock(article_metadata=lambda art, m: {'pmcid': m['pmcid'], 'year': '2006'}))
+  requests = []
+
+  def efetch(db, id, rettype):
+    requests.append(id.split(','))
+    return id
+
+  def read(handle):
+    return {'PubmedArticle': [pubmed_article(p, PMC.get(p)) for p in handle.split(',')]}
+
+  monkeypatch.setattr(bf.Entrez, 'efetch', efetch)
+  monkeypatch.setattr(bf.Entrez, 'read', read)
+  d = bf.BackfillDownloader('me@example.org', 'KEY', str(tmp_path / 'backfill'), 2005, 2006,
+                            previous_pmcids={'PMC_OLD'}, batch_size=2, part_size=2)
+  d.crd._get_pmids = lambda: YEARS[int(d.crd.start_year)]
+  d.requests = requests
+  return d
+
+
+def ok_record(pmcid):
+  return {'article_id': pmcid, 'article_metadata': {'year': '2006'}, 'cases': [{'case_id': f'{pmcid}_01'}]}
+
+
+def test_prefetch_batches_and_skips_no_pmc_and_previous(downloader):
+  assert downloader.collect_pmids() == 8
+  stats = downloader.prefetch()
+  assert stats == {'candidate': 3, 'in_previous': 1, 'no_pmc': 4}
+  assert all(len(r) <= 2 for r in downloader.requests)      # batches, not one request per ID
+  assert sum(len(r) for r in downloader.requests) == 8
+  downloader.requests.clear()
+  downloader.prefetch()                                      # a second run does nothing
+  assert downloader.requests == []
+
+
+def test_download_resumes_after_interruption_and_skips_nothing(downloader):
+  downloader.collect_pmids()
+  downloader.prefetch()
+  calls = []
+
+  def process(pmid, mapping, metadata=None):
+    calls.append(pmid)
+    if len(calls) == 2:
+      raise KeyboardInterrupt  # the user stops the cell in the middle of the second article
+    return 'ok', ok_record(mapping['pmcid'])
+
+  downloader.crd._process_article = process
+  with pytest.raises(KeyboardInterrupt):
+    downloader.download()
+  assert downloader.download_stats() == {'ok': 1}            # the first article was kept
+
+  calls.clear()
+  downloader.crd._process_article = lambda pmid, mapping, metadata=None: (
+    ('empty', {}) if pmid == '108' else ('ok', ok_record(mapping['pmcid'])))
+  downloader.download()
+  assert downloader.download_stats() == {'ok': 2, 'empty': 1}  # nothing done twice, nothing lost
+
+  out = downloader.build_case_report_json(os.path.join(downloader.folder, 'case_report_dataset.json'))
+  assert out['articles'] == 2 and out['cases'] == 2
+  data = json.load(open(os.path.join(downloader.folder, 'case_report_dataset.json')))
+  assert sorted(d['article_id'] for d in data) == ['PMC2', 'PMC6']
+
+
+def test_an_error_in_one_article_does_not_stop_the_run(downloader):
+  downloader.collect_pmids()
+  downloader.prefetch()
+  def process(pmid, mapping, metadata=None):
+    if pmid == '102':
+      raise ValueError('bad XML')
+    return 'ok', ok_record(mapping['pmcid'])
+  downloader.crd._process_article = process
+  assert downloader.download() == {'er': 1, 'ok': 2}
+
+
+def test_a_line_cut_by_a_crash_is_ignored_and_the_next_run_starts_a_new_file(tmp_path):
+  folder = tmp_path / 'parts'
+  w = bf._PartWriter(str(folder), 'articles', 10)
+  w.write({'pmid': '1'})
+  w.close()
+  with open(folder / 'articles_00001.jsonl', 'a') as fh:
+    fh.write('{"pmid": "2", "stat')                          # the machine died while writing
+  assert [r['pmid'] for r in bf._read_jsonl(str(folder / 'articles_*.jsonl'))] == ['1']
+  w = bf._PartWriter(str(folder), 'articles', 10)
+  w.write({'pmid': '2'})
+  w.close()
+  assert sorted(os.listdir(folder)) == ['articles_00001.jsonl', 'articles_00002.jsonl']
+  assert [r['pmid'] for r in bf._read_jsonl(str(folder / 'articles_*.jsonl'))] == ['1', '2']
+
+
+def test_retry_gives_up_after_the_last_try(monkeypatch):
+  monkeypatch.setattr(bf.time, 'sleep', lambda s: None)
+  attempts = []
+  def flaky():
+    attempts.append(1)
+    if len(attempts) < 3:
+      raise OSError('HTTP 500')
+    return 'ok'
+  assert bf._retry(flaky) == 'ok'
+  with pytest.raises(OSError):
+    bf._retry(lambda: (_ for _ in ()).throw(OSError('down')), tries=2)
+
+
+# ---------- image checkpoints ----------
+
+def make_creator(tmp_path):
+  mc = MulticareCreator.__new__(MulticareCreator)
+  mc.main_folder = str(tmp_path / 'run')
+  mc.images_folder = os.path.join(mc.main_folder, 'images')
+  os.makedirs(mc.images_folder, exist_ok=True)
+  return mc
+
+
+def test_image_splits_are_saved_as_zips_and_restored_on_a_new_machine(tmp_path):
+  drive = str(tmp_path / 'drive' / 'image_chunks')
+  mc = make_creator(tmp_path)
+  split = os.path.join(mc.images_folder, 'data_splits', 'split_3_of_100')
+  os.makedirs(os.path.join(split, 'processed_images'))
+  os.makedirs(os.path.join(split, 'progress'))
+  open(os.path.join(split, 'processed_images', 'PMC1_a.jpg'), 'wb').write(b'img')
+  open(os.path.join(split, 'progress', 'PMC1_a.jpg_ok.txt'), 'w').close()
+  open(os.path.join(split, '.done'), 'w').close()
+  mc._save_image_chunk(split, drive)
+  assert os.listdir(drive) == ['split_3_of_100.zip']
+  assert not [f for f in os.listdir(mc.main_folder) if f.endswith('.zip')]   # the local copy is removed
+
+  new = make_creator(tmp_path / 'new_machine')
+  new._restore_image_chunks(drive)
+  restored = os.path.join(new.images_folder, 'data_splits', 'split_3_of_100')
+  assert open(os.path.join(restored, 'processed_images', 'PMC1_a.jpg'), 'rb').read() == b'img'
+  assert os.path.exists(os.path.join(restored, '.done'))
+
+
+def test_finished_image_splits_are_skipped_and_reported(tmp_path):
+  csv = tmp_path / 'captions.csv'
+  csv.write_text('file\nPMC1_fig1_undivided_1_1.jpg\nPMC2_fig1_undivided_1_1.jpg\n')
+  ip = ImagePreprocessor(str(csv), str(tmp_path / 'images'), data_split=2)
+  open(os.path.join(ip.partial_data_folders[0], '.done'), 'w').close()
+  processed, finished = [], []
+  ip._run_image_processing = lambda folder: processed.append(folder)
+  ip.create_image_dataset(on_split_done=finished.append)
+  assert processed == [ip.partial_data_folders[1]] == finished
+  assert os.path.exists(os.path.join(ip.partial_data_folders[1], '.done'))
+
+
+def test_download_dataset_from_prebuilt_articles_stops_after_images(tmp_path, monkeypatch):
+  import multiversity.multicare_creator as mcm
+  mc = make_creator(tmp_path)
+  mc.case_report_json_path = os.path.join(mc.main_folder, 'case_report_dataset.json')
+  mc.caption_df_path = os.path.join(mc.main_folder, 'captions_and_labels.csv')
+  for attr, value in dict(new_dataset=False, gaussian_n=13, low_canny=1, high_canny=20, edge_minimum=100, min_size=100,
+                          cropping_iterations=3, image_data_split=2).items():
+    setattr(mc, attr, value)
+  prebuilt = tmp_path / 'drive' / 'case_report_dataset.json'
+  prebuilt.parent.mkdir()
+  prebuilt.write_text(json.dumps([ok_record('PMC2'), ok_record('PMC_OLD')]))
+
+  monkeypatch.setattr(mcm, 'CaseReportDownloader', mock.Mock(side_effect=AssertionError('no PubMed search expected')))
+  class FakeCaptions:
+    def __init__(self, path):
+      self.label_dataset = __import__('pandas').DataFrame({'file': ['PMC2_fig1_undivided_1_1.jpg']})
+    def create_subcaption_dataset(self, csv_path):
+      self.label_dataset.to_csv(csv_path, index=False)
+  monkeypatch.setattr(mcm, 'CaptionPreprocessor', FakeCaptions)
+  mc._label_dataset_fix = lambda df: df
+  monkeypatch.setattr(ImagePreprocessor, '_run_image_processing', lambda self, folder: None)
+  mc._manage_dataset_files = mock.Mock(side_effect=AssertionError('should have stopped after the images'))
+
+  drive = str(tmp_path / 'drive' / 'image_chunks')
+  finished = mc.download_dataset(previous_pmcid_list=['PMC_OLD'], prebuilt_case_reports=str(prebuilt),
+                                 stop_after='images', image_checkpoint_dir=drive)
+  assert finished is False
+  assert [d['article_id'] for d in mc.crd.dataset] == ['PMC2']          # the previous article was filtered out
+  assert sorted(os.listdir(drive)) == ['split_1_of_2.zip', 'split_2_of_2.zip']
