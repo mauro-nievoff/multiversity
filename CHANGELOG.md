@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.4
+
+### Fixed
+- Backfill license check: results are saved to Drive in batches (at most every 10 seconds) instead of forcing each line to disk, which limited the step to about 13 articles per second. It now checks 32 at a time. An interruption loses at most 10 seconds of checks, which are redone.
+
 ## 2.2.3
 
 ### Fixed
