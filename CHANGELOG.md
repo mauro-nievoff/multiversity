@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1
+
+### Changed
+- Backfill: before downloading, the candidates are checked against PMC's open-access bucket (listed once, 1,000 articles per request, from Amazon S3 rather than NCBI; resumable). Articles that are not open access cannot be downloaded as full text: PMC answered them with HTTP 500, and the retries cost 10–15 s each, which made most of the run wasted time. They are now skipped.
+
 ## 2.2.0
 
 ### Added

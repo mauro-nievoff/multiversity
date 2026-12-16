@@ -6,9 +6,11 @@ time and resumed later, losing at most the article that was being downloaded:
 1. collect_pmids(): the PubMed IDs of each year, with the month/day splitting of the library (one JSON file per year).
 2. prefetch(): the PubMed records, 200 per request, which give the PMC ID and the article metadata. IDs without a PMC
    version and articles already in the previous version are set aside here, so they are never downloaded.
-3. download(): the full text of each remaining article from PMC, processed exactly as in a regular update
+3. list_open_access(): the PMC IDs in PMC's open-access bucket (pages of 1,000 from Amazon S3, not NCBI). Candidates that
+   are not there cannot be downloaded as full text (PMC answers HTTP 500 after retries), so they are skipped.
+4. download(): the full text of each remaining article from PMC, processed exactly as in a regular update
    (CaseReportDownloader._process_article). One JSON line per article, in files of `part_size` lines.
-4. build_case_report_json(): the case_report_dataset.json that MulticareCreator.update_dataset(prebuilt_case_reports=...)
+5. build_case_report_json(): the case_report_dataset.json that MulticareCreator.update_dataset(prebuilt_case_reports=...)
    takes for phase 2 (captions, images, classification, merge).
 
 Requests are sequential (the Entrez module keeps them under NCBI's limit of 10 per second with an API key).
@@ -16,13 +18,17 @@ Requests are sequential (the Entrez module keeps them under NCBI's limit of 10 p
 import glob
 import json
 import os
+import re
 import time
 from collections import Counter
+
+import requests
 
 from Bio import Entrez
 from tqdm.auto import tqdm
 
 from multiversity import _pubmed
+from multiversity._http import HEADERS
 from multiversity.multicare_creator import CaseReportDownloader
 
 
@@ -100,7 +106,7 @@ class BackfillDownloader:
     self.previous_pmcids = set(previous_pmcids)
     self.batch_size = batch_size
     self.part_size = part_size
-    for sub in ('pmids', 'prefetch', 'articles'):
+    for sub in ('pmids', 'prefetch', 'articles', 'open_access'):
       os.makedirs(os.path.join(folder, sub), exist_ok=True)
     # The downloader of the library does the searching and the article processing, so the output is the same as in an update.
     self.crd = CaseReportDownloader(email, api_key, main_folder=os.path.join(folder, '_work'), data_split=1,
@@ -199,13 +205,67 @@ class BackfillDownloader:
     print('Prefetch: ' + ', '.join(f'{k} {v:,}' for k, v in sorted(stats.items())))
     return dict(stats)
 
-  # ---------- 3. Full texts ----------
+  # ---------- 3. Open-access list ----------
 
-  def download(self):
-    """Download and process each candidate article. Stop it any time: the next run continues with the next article."""
+  OPEN_ACCESS_BUCKET = 'https://pmc-oa-opendata.s3.amazonaws.com/'
+
+  def list_open_access(self):
+    """List the PMC IDs in the open-access bucket, one page of 1,000 at a time (resumable after each page)."""
+    folder = os.path.join(self.folder, 'open_access')
+    state_path = os.path.join(folder, 'state.json')
+    state = json.load(open(state_path)) if os.path.exists(state_path) else {'token': None, 'pages': 0, 'complete': False}
+    if state['complete']:
+      return self._open_access_ids()
+    print('Listing the open-access articles of PMC (pages of 1,000; resumable).')
+    bar = tqdm(unit='page', initial=state['pages'])
+    try:
+      while True:
+        params = {'list-type': '2', 'delimiter': '/', 'max-keys': '1000'}
+        if state['token']:
+          params['continuation-token'] = state['token']
+        def page():
+          r = requests.get(self.OPEN_ACCESS_BUCKET, params=params, headers=HEADERS, timeout=60)
+          r.raise_for_status()
+          return r.text
+        text = _retry(page)
+        ids = re.findall(r'<Prefix>(PMC\d+)\.\d+/</Prefix>', text)
+        with open(os.path.join(folder, f"pmcids_{state['pages'] + 1:05d}.txt"), 'w') as fh:
+          fh.write('\n'.join(ids))
+        token = re.search(r'<NextContinuationToken>(.*?)</NextContinuationToken>', text)
+        state = {'token': token.group(1) if token else None, 'pages': state['pages'] + 1,
+                 'complete': '<IsTruncated>true</IsTruncated>' not in text}
+        with open(state_path + '.tmp', 'w') as fh:
+          json.dump(state, fh)
+        os.replace(state_path + '.tmp', state_path)
+        bar.update(1)
+        if state['complete']:
+          break
+    finally:
+      bar.close()
+    ids = self._open_access_ids()
+    print(f'{len(ids):,} open-access articles in PMC.')
+    return ids
+
+  def _open_access_ids(self):
+    ids = set()
+    for path in glob.glob(os.path.join(self.folder, 'open_access', 'pmcids_*.txt')):
+      with open(path) as fh:
+        ids.update(line.strip() for line in fh if line.strip())
+    return ids
+
+  # ---------- 4. Full texts ----------
+
+  def download(self, open_access_only=True):
+    """Download and process each candidate article. Stop it any time: the next run continues with the next article.
+    open_access_only: skip the candidates that are not in PMC's open-access bucket (they cannot be downloaded)."""
     done = {r['pmid'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl'))}
     candidates = [r for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
                   if r['status'] == 'candidate' and r['pmid'] not in done]
+    if open_access_only:
+      open_access = self.list_open_access()
+      before = len(candidates)
+      candidates = [r for r in candidates if r['pmcid'] in open_access]
+      print(f'{before - len(candidates):,} candidates are not open access and are skipped.')
     print(f'{len(candidates):,} articles to download ({len(done):,} already done).')
     writer = _PartWriter(os.path.join(self.folder, 'articles'), 'articles', self.part_size)
     try:
@@ -227,7 +287,7 @@ class BackfillDownloader:
     print('Download: ' + ', '.join(f'{k} {v:,}' for k, v in sorted(stats.items())))
     return dict(stats)
 
-  # ---------- 4. Output for phase 2 ----------
+  # ---------- 5. Output for phase 2 ----------
 
   def build_case_report_json(self, path):
     """Write the downloaded articles (status 'ok') as a case_report_dataset.json for update_dataset(prebuilt_case_reports=...)."""
