@@ -40,11 +40,38 @@ def downloader(tmp_path, monkeypatch):
 
   monkeypatch.setattr(bf.Entrez, 'efetch', efetch)
   monkeypatch.setattr(bf.Entrez, 'read', read)
+  monkeypatch.setattr(bf.requests, 'get', fake_bucket(['PMC2', 'PMC6', 'PMC8', 'PMC_OLD']))
   d = bf.BackfillDownloader('me@example.org', 'KEY', str(tmp_path / 'backfill'), 2005, 2006,
                             previous_pmcids={'PMC_OLD'}, batch_size=2, part_size=2)
   d.crd._get_pmids = lambda: YEARS[int(d.crd.start_year)]
   d.requests = requests
   return d
+
+
+class FakeResponse:
+  def __init__(self, text):
+    self.text = text
+  def raise_for_status(self):
+    pass
+
+
+def fake_bucket(pmcids, page_size=2, calls=None, fail_on_page=None):
+  """S3 ListObjectsV2 with delimiter: pages of common prefixes like PMC2.1/, with a continuation token."""
+  prefixes = [f'{p}.1/' for p in sorted(pmcids)] + ['metadata/']
+  def get(url, params, headers, timeout):
+    start = int(params.get('continuation-token', 0))
+    if calls is not None:
+      calls.append(start)
+    if fail_on_page is not None and start // page_size == fail_on_page:
+      raise KeyboardInterrupt
+    chunk = prefixes[start:start + page_size]
+    more = start + page_size < len(prefixes)
+    body = ''.join(f'<CommonPrefixes><Prefix>{x}</Prefix></CommonPrefixes>' for x in chunk)
+    body += f'<IsTruncated>{"true" if more else "false"}</IsTruncated>'
+    if more:
+      body += f'<NextContinuationToken>{start + page_size}</NextContinuationToken>'
+    return FakeResponse(body)
+  return get
 
 
 def ok_record(pmcid):
@@ -200,3 +227,27 @@ def test_download_dataset_from_prebuilt_articles_stops_after_images(tmp_path, mo
   assert finished is False
   assert [d['article_id'] for d in mc.crd.dataset] == ['PMC2']          # the previous article was filtered out
   assert sorted(os.listdir(drive)) == ['split_1_of_2.zip', 'split_2_of_2.zip']
+
+
+def test_candidates_that_are_not_open_access_are_skipped(downloader, monkeypatch):
+  monkeypatch.setattr(bf.requests, 'get', fake_bucket(['PMC2', 'PMC8']))   # PMC6 is not open access
+  downloader.collect_pmids()
+  downloader.prefetch()
+  seen = []
+  downloader.crd._process_article = lambda pmid, mapping, metadata=None: (seen.append(mapping['pmcid']) or ('ok', ok_record(mapping['pmcid'])))
+  downloader.download()
+  assert seen == ['PMC2', 'PMC8']
+
+
+def test_open_access_listing_resumes_from_the_last_page(downloader, monkeypatch):
+  calls = []
+  monkeypatch.setattr(bf.requests, 'get', fake_bucket(['PMC2', 'PMC4', 'PMC6', 'PMC8'], calls=calls, fail_on_page=2))
+  with pytest.raises(KeyboardInterrupt):
+    downloader.list_open_access()
+  calls.clear()
+  monkeypatch.setattr(bf.requests, 'get', fake_bucket(['PMC2', 'PMC4', 'PMC6', 'PMC8'], calls=calls))
+  assert downloader.list_open_access() == {'PMC2', 'PMC4', 'PMC6', 'PMC8'}
+  assert calls == [4]                       # pages 1 and 2 were not requested again
+  calls.clear()
+  downloader.list_open_access()             # complete: nothing requested
+  assert calls == []
