@@ -15,10 +15,12 @@ time and resumed later, losing at most the article that was being downloaded:
 
 Requests are sequential (the Entrez module keeps them under NCBI's limit of 10 per second with an API key).
 """
+import concurrent.futures as cf
 import glob
 import json
 import os
 import re
+import threading
 import time
 from collections import Counter
 
@@ -28,6 +30,7 @@ from Bio import Entrez
 from tqdm.auto import tqdm
 
 from multiversity import _pubmed
+from multiversity import multicare_creator as _mc
 from multiversity._http import HEADERS
 from multiversity.multicare_creator import CaseReportDownloader
 
@@ -45,6 +48,38 @@ def _retry(fn, *args, tries=6, **kwargs):
       wait = min(2 ** attempt, 60)
       print(f'  {type(e).__name__}: {e} (retrying in {wait} s)')
       time.sleep(wait)
+
+
+def _normalize_license(value):
+  """'CC BY-NC-ND 4.0', 'cc-by-nc-nd', 'https://creativecommons.org/licenses/by-nc-nd/4.0/' -> 'CC BY-NC-ND';
+  CC0 -> 'CC0'; author manuscripts -> 'author_manuscript'; anything else -> None (not recognized)."""
+  if not value or not isinstance(value, str):
+    return None
+  v = value.strip().lower()
+  if 'manuscript' in v:
+    return 'author_manuscript'
+  if 'cc0' in v or 'publicdomain/zero' in v:
+    return 'CC0'
+  m = re.search(r'(?:^|[^a-z])by((?:[-_ ](?:nc|sa|nd))*)(?:[^a-z]|$)', v)
+  if m and ('cc' in v or 'creativecommons' in v):
+    parts = re.findall(r'nc|sa|nd', m.group(1))
+    return 'CC BY' + ''.join('-' + p.upper() for p in parts)
+  return None
+
+
+def _license_from_metadata(meta):
+  """The license in an article's metadata JSON from the PMC open-access bucket."""
+  if not isinstance(meta, dict):
+    return None
+  if meta.get('is_manuscript') in (True, 'true', 'True', 1):
+    return 'author_manuscript'
+  for key in ('license_code', 'license', 'license_type', 'licence', 'license_url'):
+    value = meta.get(key)
+    if isinstance(value, dict):
+      value = value.get('code') or value.get('type') or value.get('url')
+    if value:
+      return str(value)
+  return None
 
 
 def _read_jsonl(pattern):
@@ -89,6 +124,51 @@ class _PartWriter:
       self.fh = None
 
 
+class _RateLimiter:
+  """Spaces requests from several threads so that, together, they never exceed max_per_second.
+  pause() holds every thread back for a while (used when NCBI answers 429, too many requests)."""
+
+  def __init__(self, max_per_second):
+    self.interval = 1.0 / max_per_second
+    self.lock = threading.Lock()
+    self.next_time = 0.0
+
+  def wait(self):
+    with self.lock:
+      start = max(time.monotonic(), self.next_time)
+      self.next_time = start + self.interval
+    delay = start - time.monotonic()
+    if delay > 0:
+      time.sleep(delay)
+
+  def pause(self, seconds):
+    with self.lock:
+      self.next_time = max(self.next_time, time.monotonic() + seconds)
+
+
+def _rate_limited_http_get(limiter):
+  """The library's _http_get (timeout, retries, status 599 on failure), with every attempt going through limiter."""
+  def get(url, timeout=60, retries=3):
+    for attempt in range(retries):
+      limiter.wait()
+      try:
+        response = requests.get(url, timeout=timeout, headers=HEADERS)
+        if response.status_code == 429:
+          limiter.pause(10 * (attempt + 1))  # all threads slow down
+          continue
+        if response.status_code < 500:
+          return response
+      except requests.RequestException:
+        pass
+      time.sleep(2 ** attempt)
+    failed = requests.Response()
+    failed.status_code = 599
+    failed._content = b''
+    failed.url = url
+    return failed
+  return get
+
+
 class BackfillDownloader:
 
   def __init__(self, email, api_key, folder, start_year, end_year, previous_pmcids=(), batch_size=200, part_size=1000,
@@ -106,7 +186,8 @@ class BackfillDownloader:
     self.previous_pmcids = set(previous_pmcids)
     self.batch_size = batch_size
     self.part_size = part_size
-    for sub in ('pmids', 'prefetch', 'articles', 'open_access'):
+    self.license_types = list(license_types)
+    for sub in ('pmids', 'prefetch', 'articles', 'open_access', 'licenses'):
       os.makedirs(os.path.join(folder, sub), exist_ok=True)
     # The downloader of the library does the searching and the article processing, so the output is the same as in an update.
     self.crd = CaseReportDownloader(email, api_key, main_folder=os.path.join(folder, '_work'), data_split=1,
@@ -255,9 +336,12 @@ class BackfillDownloader:
 
   # ---------- 4. Full texts ----------
 
-  def download(self, open_access_only=True):
-    """Download and process each candidate article. Stop it any time: the next run continues with the next article.
-    open_access_only: skip the candidates that are not in PMC's open-access bucket (they cannot be downloaded)."""
+  def download(self, open_access_only=True, workers=3, max_requests_per_second=2.5):
+    """Download and process each candidate article. Stop it any time: the next run continues where it stopped
+    (the articles in progress, at most `workers`, are downloaded again).
+    open_access_only: skip the candidates that are not in PMC's open-access bucket (they cannot be downloaded).
+    workers: articles downloaded at the same time. max_requests_per_second: the limit for all of them together
+      (NCBI's baseline for its APIs is 3 per second); a 429 answer slows every worker down."""
     done = {r['pmid'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl'))}
     candidates = [r for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
                   if r['status'] == 'candidate' and r['pmid'] not in done]
@@ -266,21 +350,108 @@ class BackfillDownloader:
       before = len(candidates)
       candidates = [r for r in candidates if r['pmcid'] in open_access]
       print(f'{before - len(candidates):,} candidates are not open access and are skipped.')
-    print(f'{len(candidates):,} articles to download ({len(done):,} already done).')
+    licenses = self._known_licenses()
+    if licenses:
+      before = len(candidates)
+      candidates = [r for r in candidates if self._license_accepted(licenses.get(r['pmcid']))]
+      print(f'{before - len(candidates):,} candidates have a license that is not accepted and are skipped.')
+    print(f'{len(candidates):,} articles to download ({len(done):,} already done), '
+          f'{workers} at a time, at most {max_requests_per_second} requests per second.')
+
+    limiter = _RateLimiter(max_requests_per_second)
+    original_get = _mc._http_get
+    _mc._http_get = _rate_limited_http_get(limiter)  # used by CaseReportDownloader._get_case_report
     writer = _PartWriter(os.path.join(self.folder, 'articles'), 'articles', self.part_size)
+    bar = tqdm(total=len(candidates), unit='article')
+    executor = cf.ThreadPoolExecutor(max_workers=workers)
+    queue = iter(candidates)
+    pending = {}
+
+    def submit_next():
+      c = next(queue, None)
+      if c is not None:
+        pending[executor.submit(self._download_one, c)] = c
+
     try:
-      for c in tqdm(candidates, unit='article'):
-        try:
-          status, outcome = self.crd._process_article(c['pmid'], c['id_mapping'], metadata=c.get('metadata'))
-        except KeyboardInterrupt:
-          raise
-        except Exception as e:  # never stop the whole run for one article
-          status, outcome = 'er', {'pmcid': c['pmcid'], 'error': f'{type(e).__name__}: {e}'}
-        writer.write({'pmid': c['pmid'], 'pmcid': c['pmcid'], 'status': status,
-                      'record': outcome if status == 'ok' else None})
+      for _ in range(workers * 2):
+        submit_next()
+      while pending:
+        finished, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
+        for future in finished:
+          pending.pop(future)
+          writer.write(future.result())  # only the main thread writes
+          bar.update(1)
+          submit_next()
+    finally:
+      for future in pending:
+        future.cancel()
+      executor.shutdown(wait=True)
+      _mc._http_get = original_get
+      writer.close()
+      bar.close()
+    return self.download_stats()
+
+  def _download_one(self, c):
+    try:
+      status, outcome = self.crd._process_article(c['pmid'], c['id_mapping'], metadata=c.get('metadata'))
+    except Exception as e:  # never stop the whole run for one article
+      status, outcome = 'er', {'pmcid': c['pmcid'], 'error': f'{type(e).__name__}: {e}'}
+    return {'pmid': c['pmid'], 'pmcid': c['pmcid'], 'status': status, 'record': outcome if status == 'ok' else None}
+
+  # ---------- Licenses, from each article's metadata file in the open-access bucket ----------
+
+  def check_licenses(self, workers=16):
+    """Read the license of each open-access candidate from its metadata JSON on Amazon S3 (not NCBI), so that
+    articles with a license that is not accepted (e.g. CC BY-NC-ND, author manuscripts) are never downloaded.
+    Resumable; the requests go to S3, so they run `workers` at a time."""
+    folder = os.path.join(self.folder, 'licenses')
+    known = self._known_licenses()
+    done = {r['pmid'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl'))}
+    open_access = self.list_open_access()
+    todo = sorted({r['pmcid'] for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
+                   if r['status'] == 'candidate' and r['pmid'] not in done and r['pmcid'] in open_access} - set(known))
+    print(f'Checking the license of {len(todo):,} articles ({len(known):,} already checked), {workers} at a time.')
+    writer = _PartWriter(folder, 'licenses', 20 * self.part_size)
+    try:
+      with cf.ThreadPoolExecutor(max_workers=workers) as executor:
+        for record in tqdm(executor.map(self._read_license, todo), total=len(todo), unit='article'):
+          writer.write(record)
     finally:
       writer.close()
-    return self.download_stats()
+    licenses = self._known_licenses()
+    skipped = sum(not self._license_accepted(v) for v in licenses.values())
+    print(f'{skipped:,} of {len(licenses):,} checked articles have a license that is not accepted.')
+    return licenses
+
+  def _read_license(self, pmcid):
+    def get(url):
+      r = requests.get(url, headers=HEADERS, timeout=60)
+      if r.status_code in (403, 404):
+        return None
+      r.raise_for_status()
+      return r
+    try:
+      r = _retry(get, f'{self.OPEN_ACCESS_BUCKET}{pmcid}.1/{pmcid}.1.json', tries=4)
+      if r is None:  # not version 1: find the latest version
+        listing = _retry(get, f'{self.OPEN_ACCESS_BUCKET}?list-type=2&delimiter=/&prefix={pmcid}.', tries=4)
+        versions = sorted(int(v) for v in re.findall(rf'<Prefix>{pmcid}\.(\d+)/</Prefix>', listing.text if listing else ''))
+        r = _retry(get, f'{self.OPEN_ACCESS_BUCKET}{pmcid}.{versions[-1]}/{pmcid}.{versions[-1]}.json', tries=4) if versions else None
+      return {'pmcid': pmcid, 'license': _license_from_metadata(r.json()) if r is not None else None}
+    except Exception as e:
+      return {'pmcid': pmcid, 'license': None, 'error': f'{type(e).__name__}: {e}'}
+
+  def _known_licenses(self):
+    return {r['pmcid']: r.get('license') for r in _read_jsonl(os.path.join(self.folder, 'licenses', 'licenses_*.jsonl'))}
+
+  def _license_accepted(self, license_):
+    """False only when the license is clearly not accepted; unknown or unusual licenses are downloaded and checked as usual."""
+    norm = _normalize_license(license_)
+    if norm is None:
+      return True
+    if norm == 'author_manuscript':
+      return not self.license_types or 'author_manuscript' in self.license_types
+    accepted = {_normalize_license(l) for l in self.license_types}
+    return not self.license_types or norm in accepted
 
   def download_stats(self):
     stats = Counter(r['status'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl')))

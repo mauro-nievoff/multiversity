@@ -8,7 +8,7 @@ with open("requirements.txt") as f:
 
 setup(
     name="multiversity",
-    version="2.2.1",
+    version="2.2.2",
     author="Mauro Nievas Offidani",
     description="A Python library for creating customized subsets of the MultiCaRe Dataset",
     long_description=long_description,
