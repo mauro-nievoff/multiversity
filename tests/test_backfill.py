@@ -1,3 +1,4 @@
+import glob
 import json
 import os
 import zipfile
@@ -343,3 +344,21 @@ def test_licenses_are_read_from_the_bucket_and_used_to_skip(downloader, monkeypa
   downloader.crd._process_article = lambda pmid, m, metadata=None: (seen.append(m['pmcid']) or ('ok', ok_record(m['pmcid'])))
   downloader.download()
   assert seen == ['PMC2']
+
+
+def test_open_access_list_is_read_once_and_then_from_one_file(downloader, monkeypatch):
+  monkeypatch.setattr(bf.requests, 'get', fake_bucket(['PMC2', 'PMC6', 'PMC8']))
+  assert downloader.list_open_access() == {'PMC2', 'PMC6', 'PMC8'}
+  combined = os.path.join(downloader.folder, 'open_access', 'all_pmcids.txt.gz')
+  fresh = bf.BackfillDownloader.__new__(bf.BackfillDownloader)   # a new runtime: nothing in memory
+  fresh.folder = downloader.folder
+  if not os.path.exists(combined):
+    fresh._open_access_ids()                                     # the first full read writes the combined file
+  assert os.path.exists(combined)
+  for path in glob.glob(os.path.join(downloader.folder, 'open_access', 'pmcids_*.txt')):
+    os.remove(path)                                              # pages no longer needed
+  fresh._open_access_cache = None
+  assert fresh._open_access_ids() == {'PMC2', 'PMC6', 'PMC8'}
+  opened = []
+  monkeypatch.setattr(bf.gzip, 'open', lambda *a, **k: opened.append(a) or (_ for _ in ()).throw(AssertionError))
+  assert fresh._open_access_ids() == {'PMC2', 'PMC6', 'PMC8'} and opened == []   # then from memory

@@ -17,9 +17,12 @@ Requests are sequential (the Entrez module keeps them under NCBI's limit of 10 p
 """
 import concurrent.futures as cf
 import glob
+import gzip
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -328,10 +331,35 @@ class BackfillDownloader:
     return ids
 
   def _open_access_ids(self):
-    ids = set()
-    for path in glob.glob(os.path.join(self.folder, 'open_access', 'pmcids_*.txt')):
+    """The saved open-access list. Read once per session and kept in memory. The first full read also writes it as
+    one compressed file, because Google Drive is slow to open thousands of small files on a new runtime."""
+    if getattr(self, '_open_access_cache', None) is not None:
+      return self._open_access_cache
+    folder = os.path.join(self.folder, 'open_access')
+    combined = os.path.join(folder, 'all_pmcids.txt.gz')
+    state_path = os.path.join(folder, 'state.json')
+    complete = os.path.exists(state_path) and json.load(open(state_path)).get('complete')
+    if complete and os.path.exists(combined):
+      with gzip.open(combined, 'rt') as fh:
+        ids = {line.strip() for line in fh if line.strip()}
+      self._open_access_cache = ids
+      return ids
+
+    def read(path):
       with open(path) as fh:
-        ids.update(line.strip() for line in fh if line.strip())
+        return [line.strip() for line in fh if line.strip()]
+    paths = sorted(glob.glob(os.path.join(folder, 'pmcids_*.txt')))
+    ids = set()
+    with cf.ThreadPoolExecutor(max_workers=32) as executor:  # Drive opens files faster in parallel
+      for chunk in tqdm(executor.map(read, paths), total=len(paths), unit='page', desc='Reading the open-access list'):
+        ids.update(chunk)
+    if complete:
+      local = os.path.join(tempfile.gettempdir(), 'all_pmcids.txt.gz')
+      with gzip.open(local, 'wt') as fh:
+        fh.write('\n'.join(sorted(ids)))
+      shutil.copyfile(local, combined + '.tmp')
+      os.replace(combined + '.tmp', combined)
+      self._open_access_cache = ids
     return ids
 
   # ---------- 4. Full texts ----------

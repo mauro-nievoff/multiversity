@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.3
+
+### Fixed
+- Backfill: the saved open-access list (about 9,600 small files) is now read in parallel with a progress bar, then kept in memory and saved as one compressed file, so later steps and new runtimes read it in seconds instead of opening every file on Google Drive again.
+
 ## 2.2.2
 
 ### Changed
