@@ -277,17 +277,81 @@ def test_rate_limiter_caps_requests_from_all_threads_together():
   assert stamps[-1] - stamps[0] >= 19 / 50 * 0.95      # 20 requests at 50/s take at least 0.38 s
 
 
-def test_429_pauses_every_worker(monkeypatch):
-  limiter = bf._RateLimiter(max_per_second=1000)
+def test_429_slows_every_worker_down_and_halves_the_rate(monkeypatch):
+  limiter = bf._RateLimiter(max_per_second=1000, start_per_second=8)
   answers = iter([429, 200])
   class R:
     def __init__(self, code):
       self.status_code = code
   monkeypatch.setattr(bf.requests, 'get', lambda url, timeout, headers: R(next(answers)))
-  paused = []
-  monkeypatch.setattr(limiter, 'pause', lambda seconds: paused.append(seconds))
+  monkeypatch.setattr(limiter, 'next_time', 0.0)
+  real_slow_down = limiter.slow_down
+  waits = []
+  monkeypatch.setattr(limiter, 'slow_down', lambda seconds=10: (waits.append(seconds), real_slow_down(0)))
   assert bf._rate_limited_http_get(limiter)('https://example.org').status_code == 200
-  assert paused == [10]
+  assert waits == [10] and limiter.rate == 4 and limiter.slowdowns == 1
+  assert bf._thread_state.transient is False
+
+
+def test_rate_rises_after_100_answers_without_429_but_never_above_the_maximum():
+  limiter = bf._RateLimiter(max_per_second=2.5, start_per_second=1.0)
+  for _ in range(100):
+    limiter.success()
+  assert abs(limiter.rate - 1.1) < 1e-9
+  for _ in range(100000):
+    limiter.success()
+  assert limiter.rate == 2.5
+  for _ in range(10):
+    limiter.slow_down(0)
+  assert limiter.rate == 0.5                                  # never below the minimum
+
+
+def test_rate_limited_articles_are_retried_not_recorded_as_failed(downloader):
+  downloader.collect_pmids()
+  downloader.prefetch()
+  tries = {}
+  def process(pmid, mapping, metadata=None):
+    tries[pmid] = tries.get(pmid, 0) + 1
+    if pmid == '106' and tries[pmid] <= 2:                   # NCBI says "too many requests" twice
+      bf._thread_state.transient = True
+      return 'er', {'pmcid': mapping['pmcid']}
+    return 'ok', ok_record(mapping['pmcid'])
+  downloader.crd._process_article = process
+  assert downloader.download(workers=2) == {'ok': 3}
+  assert tries['106'] == 3
+  assert all(r['status'] == 'ok' for r in bf._read_jsonl(os.path.join(downloader.folder, 'articles', 'articles_*.jsonl')))
+
+
+def test_articles_that_keep_hitting_rate_limits_are_left_for_the_next_run(downloader):
+  downloader.collect_pmids()
+  downloader.prefetch()
+  def process(pmid, mapping, metadata=None):
+    if pmid == '106':
+      bf._thread_state.transient = True
+      return 'er', {'pmcid': mapping['pmcid']}
+    return 'ok', ok_record(mapping['pmcid'])
+  downloader.crd._process_article = process
+  assert downloader.download(workers=2, max_retries=2) == {'ok': 2}
+  assert '106' not in downloader._done_pmids()
+
+
+def test_failures_from_older_versions_are_tried_once_more_and_new_ones_are_final(downloader):
+  downloader.collect_pmids()
+  downloader.prefetch()
+  w = bf._PartWriter(os.path.join(downloader.folder, 'articles'), 'articles', 100)
+  w.write({'pmid': '106', 'pmcid': 'PMC6', 'status': 'er', 'record': None})   # written by 2.2.4 (may be a 429)
+  w.write({'pmid': '108', 'pmcid': 'PMC8', 'status': 'er', 'record': None, 'reason': 'failed'})
+  w.close()
+  seen = []
+  def process(pmid, mapping, metadata=None):
+    seen.append(pmid)
+    return ('er', {}) if pmid == '102' else ('ok', ok_record(mapping['pmcid']))
+  downloader.crd._process_article = process
+  assert downloader.download() == {'ok': 1, 'er': 2}           # 106 recovered; latest record of each article counts
+  assert sorted(seen) == ['102', '106']
+  seen.clear()
+  downloader.download()
+  assert seen == []                                            # new failures carry a reason and are final
 
 
 def test_parallel_download_uses_the_limited_get_and_restores_it(downloader):
