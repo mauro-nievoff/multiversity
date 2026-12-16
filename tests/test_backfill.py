@@ -94,21 +94,26 @@ def test_download_resumes_after_interruption_and_skips_nothing(downloader):
   downloader.prefetch()
   calls = []
 
+  def result(pmid, mapping):
+    return ('empty', {}) if pmid == '108' else ('ok', ok_record(mapping['pmcid']))
+
   def process(pmid, mapping, metadata=None):
     calls.append(pmid)
-    if len(calls) == 2:
-      raise KeyboardInterrupt  # the user stops the cell in the middle of the second article
-    return 'ok', ok_record(mapping['pmcid'])
+    if pmid == '106':
+      raise KeyboardInterrupt  # the user stops the cell in the middle of this article
+    return result(pmid, mapping)
 
+  # Workers finish in any order, so the test does not depend on which articles were done before the stop.
   downloader.crd._process_article = process
   with pytest.raises(KeyboardInterrupt):
     downloader.download()
-  assert downloader.download_stats().get('ok', 0) >= 1        # what finished before the stop was kept
+  first_run = {r['pmid'] for r in bf._read_jsonl(os.path.join(downloader.folder, 'articles', 'articles_*.jsonl'))}
+  assert '106' not in first_run                              # the interrupted article was not saved
 
-  calls.clear()
-  downloader.crd._process_article = lambda pmid, mapping, metadata=None: (
-    ('empty', {}) if pmid == '108' else ('ok', ok_record(mapping['pmcid'])))
+  second_run = []
+  downloader.crd._process_article = lambda pmid, mapping, metadata=None: (second_run.append(pmid) or result(pmid, mapping))
   downloader.download()
+  assert '106' in second_run and not first_run & set(second_run)  # only what was missing is done again
   assert downloader.download_stats() == {'ok': 2, 'empty': 1}  # nothing done twice, nothing lost
   pmids = [r['pmid'] for r in bf._read_jsonl(os.path.join(downloader.folder, 'articles', 'articles_*.jsonl'))]
   assert sorted(pmids) == ['102', '106', '108']
