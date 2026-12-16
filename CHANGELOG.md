@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.2
+
+### Changed
+- Backfill, faster full-text download: three articles at a time, with one shared limit of 2.5 requests per second (under NCBI's baseline of 3 per second for its APIs); a 429 answer pauses all workers. Stopping it loses at most the articles in progress.
+- Backfill, new license check (`check_licenses()`): each candidate's license is read from its metadata JSON in the open-access bucket (Amazon S3, 16 at a time), and articles whose license is clearly not accepted (CC BY-NC-ND, CC BY-ND, author manuscripts) are no longer downloaded. Unknown or unusual licenses are still downloaded and checked from the full text, as before. Resumable.
+
 ## 2.2.1
 
 ### Changed

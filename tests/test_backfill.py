@@ -94,22 +94,29 @@ def test_download_resumes_after_interruption_and_skips_nothing(downloader):
   downloader.prefetch()
   calls = []
 
+  def result(pmid, mapping):
+    return ('empty', {}) if pmid == '108' else ('ok', ok_record(mapping['pmcid']))
+
   def process(pmid, mapping, metadata=None):
     calls.append(pmid)
-    if len(calls) == 2:
-      raise KeyboardInterrupt  # the user stops the cell in the middle of the second article
-    return 'ok', ok_record(mapping['pmcid'])
+    if pmid == '106':
+      raise KeyboardInterrupt  # the user stops the cell in the middle of this article
+    return result(pmid, mapping)
 
+  # Workers finish in any order, so the test does not depend on which articles were done before the stop.
   downloader.crd._process_article = process
   with pytest.raises(KeyboardInterrupt):
     downloader.download()
-  assert downloader.download_stats() == {'ok': 1}            # the first article was kept
+  first_run = {r['pmid'] for r in bf._read_jsonl(os.path.join(downloader.folder, 'articles', 'articles_*.jsonl'))}
+  assert '106' not in first_run                              # the interrupted article was not saved
 
-  calls.clear()
-  downloader.crd._process_article = lambda pmid, mapping, metadata=None: (
-    ('empty', {}) if pmid == '108' else ('ok', ok_record(mapping['pmcid'])))
+  second_run = []
+  downloader.crd._process_article = lambda pmid, mapping, metadata=None: (second_run.append(pmid) or result(pmid, mapping))
   downloader.download()
+  assert '106' in second_run and not first_run & set(second_run)  # only what was missing is done again
   assert downloader.download_stats() == {'ok': 2, 'empty': 1}  # nothing done twice, nothing lost
+  pmids = [r['pmid'] for r in bf._read_jsonl(os.path.join(downloader.folder, 'articles', 'articles_*.jsonl'))]
+  assert sorted(pmids) == ['102', '106', '108']
 
   out = downloader.build_case_report_json(os.path.join(downloader.folder, 'case_report_dataset.json'))
   assert out['articles'] == 2 and out['cases'] == 2
@@ -251,3 +258,88 @@ def test_open_access_listing_resumes_from_the_last_page(downloader, monkeypatch)
   calls.clear()
   downloader.list_open_access()             # complete: nothing requested
   assert calls == []
+
+
+def test_rate_limiter_caps_requests_from_all_threads_together():
+  import threading, time
+  limiter = bf._RateLimiter(max_per_second=50)
+  stamps = []
+  def worker():
+    for _ in range(5):
+      limiter.wait()
+      stamps.append(time.monotonic())
+  threads = [threading.Thread(target=worker) for _ in range(4)]
+  [t.start() for t in threads]
+  [t.join() for t in threads]
+  stamps.sort()
+  assert len(stamps) == 20
+  assert stamps[-1] - stamps[0] >= 19 / 50 * 0.95      # 20 requests at 50/s take at least 0.38 s
+
+
+def test_429_pauses_every_worker(monkeypatch):
+  limiter = bf._RateLimiter(max_per_second=1000)
+  answers = iter([429, 200])
+  class R:
+    def __init__(self, code):
+      self.status_code = code
+  monkeypatch.setattr(bf.requests, 'get', lambda url, timeout, headers: R(next(answers)))
+  paused = []
+  monkeypatch.setattr(limiter, 'pause', lambda seconds: paused.append(seconds))
+  assert bf._rate_limited_http_get(limiter)('https://example.org').status_code == 200
+  assert paused == [10]
+
+
+def test_parallel_download_uses_the_limited_get_and_restores_it(downloader):
+  downloader.collect_pmids()
+  downloader.prefetch()
+  original = bf._mc._http_get
+  seen = []
+  def process(pmid, mapping, metadata=None):
+    seen.append(bf._mc._http_get is not original)
+    return 'ok', ok_record(mapping['pmcid'])
+  downloader.crd._process_article = process
+  assert downloader.download(workers=3) == {'ok': 3}
+  assert all(seen) and bf._mc._http_get is original
+
+
+@pytest.mark.parametrize('raw, norm', [
+  ('CC BY', 'CC BY'), ('CC BY-NC-ND', 'CC BY-NC-ND'), ('cc by-nc-sa 4.0', 'CC BY-NC-SA'),
+  ('https://creativecommons.org/licenses/by-nc/4.0/', 'CC BY-NC'), ('CC0', 'CC0'),
+  ('author_manuscript', 'author_manuscript'), ('other', None), ('', None), (None, None)])
+def test_license_names_are_normalized(raw, norm):
+  assert bf._normalize_license(raw) == norm
+
+
+def test_only_clearly_excluded_licenses_are_skipped(downloader):
+  ok = downloader._license_accepted
+  assert ok('CC BY') and ok('CC BY-NC-SA 4.0') and ok('CC0')
+  assert not ok('CC BY-NC-ND') and not ok('author_manuscript') and not ok('CC BY-ND')
+  assert ok(None) and ok('some publisher license')        # unknown: downloaded and checked as before
+
+
+def test_licenses_are_read_from_the_bucket_and_used_to_skip(downloader, monkeypatch):
+  licenses = {'PMC2': 'CC BY', 'PMC6': 'CC BY-NC-ND', 'PMC8': None}
+  class R:
+    def __init__(self, code, data=None, text=''):
+      self.status_code, self._data, self.text = code, data, text
+    def json(self):
+      return self._data
+    def raise_for_status(self):
+      pass
+  def get(url, headers=None, timeout=None, params=None):
+    if params is not None:   # the open-access listing
+      return fake_bucket(['PMC2', 'PMC6', 'PMC8'])(url, params, headers, timeout)
+    if 'PMC8.1/' in url:     # PMC8 only has a version 2
+      return R(404)
+    if 'prefix=PMC8.' in url:
+      return R(200, text='<Prefix>PMC8.2/</Prefix>')
+    pmcid = url.split('/')[-1].split('.')[0]
+    return R(200, {'license_code': licenses[pmcid]} if licenses[pmcid] else {'is_manuscript': True})
+  monkeypatch.setattr(bf.requests, 'get', get)
+  downloader.collect_pmids()
+  downloader.prefetch()
+  assert downloader.check_licenses(workers=2) == {'PMC2': 'CC BY', 'PMC6': 'CC BY-NC-ND', 'PMC8': 'author_manuscript'}
+  seen = []
+  downloader.crd._process_article = lambda pmid, m, metadata=None: (seen.append(m['pmcid']) or ('ok', ok_record(m['pmcid'])))
+  downloader.download()
+  assert seen == ['PMC2']
