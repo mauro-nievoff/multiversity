@@ -103,8 +103,11 @@ class _PartWriter:
   """Appends JSON lines to numbered files (prefix_00001.jsonl, ...), starting a new file every part_size lines.
   A resumed run always starts a new file, so a line cut by an interruption is never followed by more data."""
 
-  def __init__(self, folder, prefix, part_size):
+  def __init__(self, folder, prefix, part_size, sync_seconds=0):
+    """sync_seconds: 0 forces every line to disk (slow on Google Drive, ~70 ms each); a positive value forces the
+    file to disk at most that often, so an interruption loses at most that many seconds of lines."""
     self.folder, self.prefix, self.part_size = folder, prefix, part_size
+    self.sync_seconds, self.last_sync = sync_seconds, time.monotonic()
     os.makedirs(folder, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(folder, f'{prefix}_*.jsonl')))
     self.index = int(os.path.basename(existing[-1])[len(prefix) + 1:-6]) if existing else 0
@@ -117,12 +120,18 @@ class _PartWriter:
       self.fh = open(os.path.join(self.folder, f'{self.prefix}_{self.index:05d}.jsonl'), 'a')
       self.lines = 0
     self.fh.write(json.dumps(record, default=str) + '\n')
+    self.lines += 1
+    if time.monotonic() - self.last_sync >= self.sync_seconds:
+      self._sync()
+
+  def _sync(self):
     self.fh.flush()
     os.fsync(self.fh.fileno())
-    self.lines += 1
+    self.last_sync = time.monotonic()
 
   def close(self):
     if self.fh is not None:
+      self._sync()
       self.fh.close()
       self.fh = None
 
@@ -428,7 +437,7 @@ class BackfillDownloader:
 
   # ---------- Licenses, from each article's metadata file in the open-access bucket ----------
 
-  def check_licenses(self, workers=16):
+  def check_licenses(self, workers=32):
     """Read the license of each open-access candidate from its metadata JSON on Amazon S3 (not NCBI), so that
     articles with a license that is not accepted (e.g. CC BY-NC-ND, author manuscripts) are never downloaded.
     Resumable; the requests go to S3, so they run `workers` at a time."""
@@ -439,7 +448,7 @@ class BackfillDownloader:
     todo = sorted({r['pmcid'] for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
                    if r['status'] == 'candidate' and r['pmid'] not in done and r['pmcid'] in open_access} - set(known))
     print(f'Checking the license of {len(todo):,} articles ({len(known):,} already checked), {workers} at a time.')
-    writer = _PartWriter(folder, 'licenses', 20 * self.part_size)
+    writer = _PartWriter(folder, 'licenses', 20 * self.part_size, sync_seconds=10)  # tiny records: save in batches
     try:
       with cf.ThreadPoolExecutor(max_workers=workers) as executor:
         for record in tqdm(executor.map(self._read_license, todo), total=len(todo), unit='article'):

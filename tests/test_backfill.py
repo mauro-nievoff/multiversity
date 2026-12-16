@@ -362,3 +362,20 @@ def test_open_access_list_is_read_once_and_then_from_one_file(downloader, monkey
   opened = []
   monkeypatch.setattr(bf.gzip, 'open', lambda *a, **k: opened.append(a) or (_ for _ in ()).throw(AssertionError))
   assert fresh._open_access_ids() == {'PMC2', 'PMC6', 'PMC8'} and opened == []   # then from memory
+
+
+def test_batched_writer_syncs_rarely_but_keeps_everything(tmp_path, monkeypatch):
+  syncs = []
+  monkeypatch.setattr(bf.os, 'fsync', lambda fd: syncs.append(fd))
+  w = bf._PartWriter(str(tmp_path), 'licenses', 1000, sync_seconds=60)
+  for i in range(500):
+    w.write({'pmcid': f'PMC{i}', 'license': 'CC BY'})
+  assert len(syncs) <= 1                                   # not once per line
+  w.close()
+  assert len(list(bf._read_jsonl(os.path.join(str(tmp_path), 'licenses_*.jsonl')))) == 500
+  syncs.clear()
+  w = bf._PartWriter(str(tmp_path), 'articles', 1000)      # default: every line, as before
+  for i in range(5):
+    w.write({'pmid': str(i)})
+  assert len(syncs) >= 5
+  w.close()
