@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.5
+
+### Fixed
+- Backfill download: NCBI's full-text service answered "too many requests" (429) at 2.5 requests per second, and every answer paused all workers. The request rate now adapts: it starts at 1 per second, halves on each 429 (not below 0.5) and rises by 10% after each 100 answers without one (up to 2.5). The progress bar shows the current rate.
+- An article whose request failed only because of 429 answers or connection errors is no longer recorded as failed: it is tried again later in the run (up to 5 times) or in the next run. Failures recorded by earlier versions, some of which were rate limits, are tried once more; new failures are recorded with a `reason` and are final.
+
 ## 2.2.4
 
 ### Fixed

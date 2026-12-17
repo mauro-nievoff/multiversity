@@ -25,7 +25,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 
 import requests
 
@@ -137,18 +137,23 @@ class _PartWriter:
 
 
 class _RateLimiter:
-  """Spaces requests from several threads so that, together, they never exceed max_per_second.
-  pause() holds every thread back for a while (used when NCBI answers 429, too many requests)."""
+  """Spaces requests from several threads so that, together, they stay under the current rate.
+  The rate adapts: it starts at start_per_second, halves (down to min_per_second) and pauses every thread when the
+  server answers 429 (too many requests), and rises by 10% after each 100 answers in a row without a 429, up to
+  max_per_second."""
 
-  def __init__(self, max_per_second):
-    self.interval = 1.0 / max_per_second
+  def __init__(self, max_per_second, start_per_second=None, min_per_second=0.5):
+    self.max_rate, self.min_rate = max_per_second, min(min_per_second, max_per_second)
+    self.rate = min(start_per_second or max_per_second, max_per_second)
     self.lock = threading.Lock()
     self.next_time = 0.0
+    self.streak = 0
+    self.slowdowns = 0
 
   def wait(self):
     with self.lock:
       start = max(time.monotonic(), self.next_time)
-      self.next_time = start + self.interval
+      self.next_time = start + 1.0 / self.rate
     delay = start - time.monotonic()
     if delay > 0:
       time.sleep(delay)
@@ -157,22 +162,49 @@ class _RateLimiter:
     with self.lock:
       self.next_time = max(self.next_time, time.monotonic() + seconds)
 
+  def slow_down(self, seconds=10):
+    with self.lock:
+      self.rate = max(self.min_rate, self.rate / 2)
+      self.streak = 0
+      self.slowdowns += 1
+      self.next_time = max(self.next_time, time.monotonic() + seconds)
+
+  def success(self):
+    with self.lock:
+      self.streak += 1
+      if self.streak >= 100:
+        self.streak = 0
+        self.rate = min(self.max_rate, self.rate * 1.1)
+
+
+_thread_state = threading.local()
+
 
 def _rate_limited_http_get(limiter):
-  """The library's _http_get (timeout, retries, status 599 on failure), with every attempt going through limiter."""
-  def get(url, timeout=60, retries=3):
+  """The library's _http_get (timeout, retries, status 599 on failure), with every attempt going through limiter.
+  When it gives up because of 429 answers or connection errors (not because of a server error), it marks the
+  current thread's request as a transient failure, so the article is tried again instead of recorded as failed."""
+  def get(url, timeout=60, retries=4):
+    _thread_state.transient = False
+    transient = False
     for attempt in range(retries):
       limiter.wait()
       try:
         response = requests.get(url, timeout=timeout, headers=HEADERS)
-        if response.status_code == 429:
-          limiter.pause(10 * (attempt + 1))  # all threads slow down
-          continue
-        if response.status_code < 500:
-          return response
       except requests.RequestException:
-        pass
+        transient = True
+        time.sleep(2 ** attempt)
+        continue
+      if response.status_code == 429:
+        transient = True
+        limiter.slow_down(10 * (attempt + 1))  # every worker waits, and the rate halves
+        continue
+      if response.status_code < 500:
+        limiter.success()
+        return response
+      transient = False
       time.sleep(2 ** attempt)
+    _thread_state.transient = transient
     failed = requests.Response()
     failed.status_code = 599
     failed._content = b''
@@ -373,13 +405,17 @@ class BackfillDownloader:
 
   # ---------- 4. Full texts ----------
 
-  def download(self, open_access_only=True, workers=3, max_requests_per_second=2.5):
+  def download(self, open_access_only=True, workers=3, max_requests_per_second=2.5, start_requests_per_second=1.0,
+               max_retries=5):
     """Download and process each candidate article. Stop it any time: the next run continues where it stopped
     (the articles in progress, at most `workers`, are downloaded again).
     open_access_only: skip the candidates that are not in PMC's open-access bucket (they cannot be downloaded).
-    workers: articles downloaded at the same time. max_requests_per_second: the limit for all of them together
-      (NCBI's baseline for its APIs is 3 per second); a 429 answer slows every worker down."""
-    done = {r['pmid'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl'))}
+    workers: articles downloaded at the same time. The request rate for all of them together starts at
+      start_requests_per_second and adapts to what NCBI accepts, never above max_requests_per_second.
+    An article whose request failed only because NCBI asked to slow down (429) or the connection failed is never
+    recorded as failed: it is tried again later in the run (up to max_retries times), or in the next run.
+    Articles recorded as failed by versions before 2.2.5 are tried once more, since some failed that way."""
+    done = self._done_pmids()
     candidates = [r for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
                   if r['status'] == 'candidate' and r['pmid'] not in done]
     if open_access_only:
@@ -392,20 +428,24 @@ class BackfillDownloader:
       before = len(candidates)
       candidates = [r for r in candidates if self._license_accepted(licenses.get(r['pmcid']))]
       print(f'{before - len(candidates):,} candidates have a license that is not accepted and are skipped.')
-    print(f'{len(candidates):,} articles to download ({len(done):,} already done), '
-          f'{workers} at a time, at most {max_requests_per_second} requests per second.')
+    print(f'{len(candidates):,} articles to download ({len(done):,} already done), {workers} at a time, '
+          f'starting at {start_requests_per_second} requests per second (at most {max_requests_per_second}).')
 
-    limiter = _RateLimiter(max_requests_per_second)
+    limiter = _RateLimiter(max_requests_per_second, start_per_second=start_requests_per_second)
     original_get = _mc._http_get
     _mc._http_get = _rate_limited_http_get(limiter)  # used by CaseReportDownloader._get_case_report
     writer = _PartWriter(os.path.join(self.folder, 'articles'), 'articles', self.part_size)
     bar = tqdm(total=len(candidates), unit='article')
     executor = cf.ThreadPoolExecutor(max_workers=workers)
     queue = iter(candidates)
+    retry_later = deque()
     pending = {}
+    given_up = 0
 
     def submit_next():
       c = next(queue, None)
+      if c is None and retry_later:
+        c = retry_later.popleft()
       if c is not None:
         pending[executor.submit(self._download_one, c)] = c
 
@@ -415,9 +455,19 @@ class BackfillDownloader:
       while pending:
         finished, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
         for future in finished:
-          pending.pop(future)
-          writer.write(future.result())  # only the main thread writes
-          bar.update(1)
+          c = pending.pop(future)
+          result = future.result()
+          if result is None:  # transient failure: not recorded, tried again later
+            c['_tries'] = c.get('_tries', 0) + 1
+            if c['_tries'] <= max_retries:
+              retry_later.append(c)
+            else:
+              given_up += 1
+              bar.update(1)
+          else:
+            writer.write(result)  # only the main thread writes
+            bar.update(1)
+          bar.set_postfix(rate=f'{limiter.rate:.2f}/s', retry=len(retry_later), refresh=False)
           submit_next()
     finally:
       for future in pending:
@@ -426,14 +476,35 @@ class BackfillDownloader:
       _mc._http_get = original_get
       writer.close()
       bar.close()
+    print(f'Final request rate: {limiter.rate:.2f} per second; NCBI asked to slow down {limiter.slowdowns:,} times.')
+    if given_up:
+      print(f'{given_up:,} articles kept failing only because of rate limits or the connection; '
+            'they are not recorded and will be tried again in the next run.')
     return self.download_stats()
 
   def _download_one(self, c):
+    _thread_state.transient = False
     try:
       status, outcome = self.crd._process_article(c['pmid'], c['id_mapping'], metadata=c.get('metadata'))
     except Exception as e:  # never stop the whole run for one article
       status, outcome = 'er', {'pmcid': c['pmcid'], 'error': f'{type(e).__name__}: {e}'}
-    return {'pmid': c['pmid'], 'pmcid': c['pmcid'], 'status': status, 'record': outcome if status == 'ok' else None}
+    if status == 'er' and getattr(_thread_state, 'transient', False):
+      return None
+    record = {'pmid': c['pmid'], 'pmcid': c['pmcid'], 'status': status, 'record': outcome if status == 'ok' else None}
+    if status == 'er':
+      record['reason'] = 'failed'  # a real failure (not a rate limit); older versions did not write this field
+    return record
+
+  def _latest_records(self):
+    latest = {}
+    for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl')):
+      latest[r['pmid']] = r
+    return latest
+
+  def _done_pmids(self):
+    """Articles that do not need downloading again: everything recorded, except failures recorded before 2.2.5
+    (no 'reason' field), which may have been rate limits and are tried once more."""
+    return {pmid for pmid, r in self._latest_records().items() if r['status'] != 'er' or 'reason' in r}
 
   # ---------- Licenses, from each article's metadata file in the open-access bucket ----------
 
@@ -443,7 +514,7 @@ class BackfillDownloader:
     Resumable; the requests go to S3, so they run `workers` at a time."""
     folder = os.path.join(self.folder, 'licenses')
     known = self._known_licenses()
-    done = {r['pmid'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl'))}
+    done = self._done_pmids()
     open_access = self.list_open_access()
     todo = sorted({r['pmcid'] for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
                    if r['status'] == 'candidate' and r['pmid'] not in done and r['pmcid'] in open_access} - set(known))
@@ -491,7 +562,7 @@ class BackfillDownloader:
     return not self.license_types or norm in accepted
 
   def download_stats(self):
-    stats = Counter(r['status'] for r in _read_jsonl(os.path.join(self.folder, 'articles', 'articles_*.jsonl')))
+    stats = Counter(r['status'] for r in self._latest_records().values())
     print('Download: ' + ', '.join(f'{k} {v:,}' for k, v in sorted(stats.items())))
     return dict(stats)
 
