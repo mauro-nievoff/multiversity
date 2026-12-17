@@ -16,7 +16,9 @@ import ast
 import calendar
 import time
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+import multiprocessing
+from collections import deque
 from collections import Counter
 import sys
 import pyarrow as pa
@@ -2264,6 +2266,23 @@ class CaptionPreprocessor():
 
   ##### ImagePreprocessor Class #####
 
+_CROP_SETTINGS = {'gaussian_n': 13, 'low_canny': 1, 'high_canny': 20, 'edge_minimum': 100, 'min_size': 100, 'cropping_iterations': 3}  # the constructor's defaults
+_crop_worker_preprocessor = None
+
+
+def _crop_worker_init(settings):
+  """Worker processes get a bare ImagePreprocessor with only the cropping settings (not the dataset in memory)."""
+  global _crop_worker_preprocessor
+  cv2.setNumThreads(1)  # one process per core already; OpenCV's own threads would compete
+  ip = ImagePreprocessor.__new__(ImagePreprocessor)
+  ip.__dict__.update(settings)
+  _crop_worker_preprocessor = ip
+
+
+def _crop_worker(input_path, output_paths, subimage_amount, progress_folder, processed_image_folder):
+  _crop_worker_preprocessor._process_image(input_path, output_paths, subimage_amount, progress_folder, processed_image_folder)
+
+
 class ImagePreprocessor():
 
   def __init__(self, input_csv_path, output_folder = 'image_dataset', new_dataset = False,
@@ -2572,11 +2591,31 @@ class ImagePreprocessor():
     image_dicts = list(split_df['file'].apply(self._get_subimage_data))
     image_data = self._get_image_data(image_dicts, processed_pmcid_list)
 
-    workers = max(1, int(getattr(self, 'image_download_workers', 8)))
-    with ThreadPoolExecutor(max_workers = workers) as executor:
+    workers = max(1, int(getattr(self, 'image_download_workers', 0) or max(8, 2 * (os.cpu_count() or 1))))  # downloads keep the croppers busy
+    # Cropping is CPU-bound: with more than one CPU it runs in that many processes (image_processing_workers).
+    croppers = int(getattr(self, 'image_processing_workers', 0) or (os.cpu_count() or 1))
+    pool = None
+    if croppers > 1:
+      methods = multiprocessing.get_all_start_methods()
+      context = multiprocessing.get_context('forkserver' if 'forkserver' in methods else 'spawn')  # never fork a process holding the dataset
+      settings = {k: getattr(self, k, default) for k, default in _CROP_SETTINGS.items()}
+      pool = ProcessPoolExecutor(max_workers = croppers, mp_context = context, initializer = _crop_worker_init, initargs = (settings,))
+    executor = ThreadPoolExecutor(max_workers = workers)
+    in_flight = deque()
+
+    def finish(pmcid, jobs):
+      for name, future in jobs:
+        try:
+          future.result()
+        except Exception:
+          self._write_progress(progress_folder, pmcid, name, 'processing-error')
+      shutil.rmtree(os.path.join('supplementary_files', pmcid), ignore_errors = True)
+
+    try:
       downloads = executor.map(self._safe_download_article_figures, image_data)
       for img, local_files in tqdm(zip(image_data, downloads), total = len(image_data)):
         pmcid = img['pmcid']
+        jobs = []
         for file_ in img['image_dicts']:
           name = file_['file_name']
           input_path = local_files.get(name) if isinstance(local_files, dict) else None
@@ -2586,11 +2625,22 @@ class ImagePreprocessor():
             self._write_progress(progress_folder, pmcid, name, 'image-not-found')
           else:
             output_paths = [f"{processed_image_folder}/{f['subcaption_id']}" for f in file_['subimage_dicts']]
-            try:
-              self._process_image(input_path, output_paths, file_['image_amount'], progress_folder, processed_image_folder)
-            except Exception:
-              self._write_progress(progress_folder, pmcid, name, 'processing-error')
-        shutil.rmtree(os.path.join('supplementary_files', pmcid), ignore_errors = True)
+            if pool is None:
+              try:
+                self._process_image(input_path, output_paths, file_['image_amount'], progress_folder, processed_image_folder)
+              except Exception:
+                self._write_progress(progress_folder, pmcid, name, 'processing-error')
+            else:
+              jobs.append((name, pool.submit(_crop_worker, input_path, output_paths, file_['image_amount'], progress_folder, processed_image_folder)))
+        in_flight.append((pmcid, jobs))
+        while len(in_flight) > max(1, croppers * 3) or (pool is None and in_flight):
+          finish(*in_flight.popleft())
+      while in_flight:
+        finish(*in_flight.popleft())
+    finally:
+      executor.shutdown(wait = False, cancel_futures = True)  # a stop does not wait for the rest of the batch's downloads
+      if pool is not None:
+        pool.shutdown(wait = True, cancel_futures = True)
 
   def _write_progress(self, progress_folder, pmcid, file_name, status):
     try:

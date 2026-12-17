@@ -113,3 +113,49 @@ def test_download_status_matches_each_file_once(tmp_path):
   creator.cp.label_dataset = pd.DataFrame({'file': ['PMC12_a_1_1.jpg', 'PMC12_b_1_1.jpg', 'PMC12_c_1_1.jpg'], 'x': [1, 2, 3]})
   creator._filter_images_dataset_by_download_status()
   assert sorted(creator.cp.label_dataset['file']) == ['PMC12_a_1_1.jpg', 'PMC12_b_1_1.jpg']
+
+
+def two_panel_jpeg():
+  img = np.full((300, 620, 3), 255, np.uint8)
+  cv2.rectangle(img, (10, 10), (290, 290), (0, 0, 0), 3)
+  cv2.circle(img, (150, 150), 60, (40, 40, 200), -1)
+  cv2.rectangle(img, (330, 10), (610, 290), (0, 0, 0), 3)
+  cv2.line(img, (340, 280), (600, 20), (200, 40, 40), 4)
+  return cv2.imencode('.jpg', img)[1].tobytes()
+
+
+def run_split(base, monkeypatch, croppers):
+  base.mkdir()
+  monkeypatch.chdir(base)
+  folder = base / 'split_1_of_1'
+  (folder / 'progress').mkdir(parents=True)
+  (folder / 'processed_images').mkdir()
+  files = ['PMC111_gr1.webp_fig1_1_2.jpg', 'PMC111_gr1.webp_fig1_2_2.jpg', 'PMC111_cureus-i01.jpg_fig2_1_1.jpg',
+           'PMC222_a_fig1_1_1.jpg']
+  pd.DataFrame({'file': files}).to_csv(folder / 'labeled_images.csv')
+  listing = LISTING.encode()
+
+  def fake_get(url, timeout=60, retries=3):
+    if 'list-type=2' in url:
+      return response(200, listing if 'PMC111' in url else b'<ListBucketResult></ListBucketResult>')
+    if url.endswith('/gr1.webp'):
+      return response(200, two_panel_jpeg())
+    if url.endswith('/cureus-i01.jpg'):
+      return response(200, jpeg_bytes())
+    return response(404)
+
+  monkeypatch.setattr(mcc, '_http_get', fake_get)
+  ip = mcc.ImagePreprocessor.__new__(mcc.ImagePreprocessor)
+  ip.gaussian_n, ip.low_canny, ip.high_canny, ip.edge_minimum, ip.min_size, ip.cropping_iterations = 13, 1, 20, 100, 100, 3
+  ip.image_download_workers = 2
+  ip.image_processing_workers = croppers
+  ip._run_image_processing(str(folder))
+  images = {f: open(folder / 'processed_images' / f, 'rb').read() for f in os.listdir(folder / 'processed_images')}
+  return sorted(os.listdir(folder / 'progress')), images
+
+
+def test_parallel_cropping_gives_exactly_the_same_output(tmp_path, monkeypatch):
+  progress_1, images_1 = run_split(tmp_path / 'one', monkeypatch, croppers=1)
+  progress_2, images_2 = run_split(tmp_path / 'two', monkeypatch, croppers=2)
+  assert progress_1 == progress_2 and images_1 == images_2
+  assert len(progress_1) >= 3 and images_1                    # something was really processed
