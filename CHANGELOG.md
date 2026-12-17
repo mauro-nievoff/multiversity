@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.0
+
+### Added
+- Backfill: `download_from_bulk()` gets the full texts from NCBI's bulk BioC-PMC archives (`https://ftp.ncbi.nlm.nih.gov/pub/wilbur/BioC-PMC/`, `*_xml_ascii.tar.gz`), the same BioC XML the BioC API serves. Each archive is streamed, only the candidates' files are kept, and they are processed with the same code in parallel processes. Resumable per article and per archive. Candidates missing from the archives are left for `download()`.
+- `CaseReportDownloader._process_article(..., bioc_xml=None)` and `_get_case_report(..., content=None)` accept BioC XML that was already obtained.
+
+### Changed
+- Backfill: `download()` runs one article at a time by default; NCBI's BioC API answered 429 to parallel requests even at low rates.
+
 ## 2.2.5
 
 ### Fixed

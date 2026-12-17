@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import tarfile
 import tempfile
 import threading
 import time
@@ -213,6 +214,57 @@ def _rate_limited_http_get(limiter):
   return get
 
 
+BULK_BIOC_URL = 'https://ftp.ncbi.nlm.nih.gov/pub/wilbur/BioC-PMC/'
+
+
+def _bulk_archive(pmcid):
+  """The NCBI bulk BioC-PMC archive that holds a PMC ID: PMC000XXXXX for IDs under 3,000,000, then one archive per
+  500,000 IDs (PMC030XXXXX, PMC035XXXXX, ...)."""
+  n = int(pmcid[3:])
+  prefix = 0 if n < 3_000_000 else (n // 500_000) * 5
+  return f'PMC{prefix:03d}XXXXX_xml_ascii.tar.gz'
+
+
+_worker_crd = None
+
+
+def _bulk_worker_init(crd_kwargs):
+  global _worker_crd
+  import warnings
+  warnings.filterwarnings('ignore')
+  _worker_crd = CaseReportDownloader(**crd_kwargs)
+
+
+def _bulk_worker(job):
+  pmid, pmcid, id_mapping, metadata, xml = job
+  try:
+    status, outcome = _worker_crd._process_article(pmid, id_mapping, metadata=metadata, bioc_xml=xml)
+  except Exception as e:
+    status, outcome = 'er', {'pmcid': pmcid, 'error': f'{type(e).__name__}: {e}'}
+  return _article_record(pmid, pmcid, status, outcome, source='bulk')
+
+
+def _article_record(pmid, pmcid, status, outcome, source=None):
+  record = {'pmid': pmid, 'pmcid': pmcid, 'status': status, 'record': outcome if status == 'ok' else None}
+  if status == 'er':
+    record['reason'] = 'failed'  # a real failure (not a rate limit); versions before 2.2.5 did not write this field
+  if source:
+    record['source'] = source
+  return record
+
+
+class _CountingReader:
+  """Wraps a stream and reports how many bytes were read (for the progress bar)."""
+
+  def __init__(self, raw, bar):
+    self.raw, self.bar = raw, bar
+
+  def read(self, size=-1):
+    data = self.raw.read(size)
+    self.bar.update(len(data))
+    return data
+
+
 class BackfillDownloader:
 
   def __init__(self, email, api_key, folder, start_year, end_year, previous_pmcids=(), batch_size=200, part_size=1000,
@@ -231,11 +283,12 @@ class BackfillDownloader:
     self.batch_size = batch_size
     self.part_size = part_size
     self.license_types = list(license_types)
-    for sub in ('pmids', 'prefetch', 'articles', 'open_access', 'licenses'):
+    for sub in ('pmids', 'prefetch', 'articles', 'open_access', 'licenses', 'bulk'):
       os.makedirs(os.path.join(folder, sub), exist_ok=True)
     # The downloader of the library does the searching and the article processing, so the output is the same as in an update.
-    self.crd = CaseReportDownloader(email, api_key, main_folder=os.path.join(folder, '_work'), data_split=1,
-                                    search=search, license_types=list(license_types))
+    self._crd_kwargs = dict(email=email, api_key=api_key, main_folder=os.path.join(folder, '_work'), data_split=1,
+                            search=search, license_types=list(license_types))
+    self.crd = CaseReportDownloader(**self._crd_kwargs)
 
   # ---------- 1. PubMed IDs ----------
 
@@ -405,7 +458,7 @@ class BackfillDownloader:
 
   # ---------- 4. Full texts ----------
 
-  def download(self, open_access_only=True, workers=3, max_requests_per_second=2.5, start_requests_per_second=1.0,
+  def download(self, open_access_only=True, workers=1, max_requests_per_second=2.5, start_requests_per_second=1.0,
                max_retries=5):
     """Download and process each candidate article. Stop it any time: the next run continues where it stopped
     (the articles in progress, at most `workers`, are downloaded again).
@@ -415,19 +468,7 @@ class BackfillDownloader:
     An article whose request failed only because NCBI asked to slow down (429) or the connection failed is never
     recorded as failed: it is tried again later in the run (up to max_retries times), or in the next run.
     Articles recorded as failed by versions before 2.2.5 are tried once more, since some failed that way."""
-    done = self._done_pmids()
-    candidates = [r for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
-                  if r['status'] == 'candidate' and r['pmid'] not in done]
-    if open_access_only:
-      open_access = self.list_open_access()
-      before = len(candidates)
-      candidates = [r for r in candidates if r['pmcid'] in open_access]
-      print(f'{before - len(candidates):,} candidates are not open access and are skipped.')
-    licenses = self._known_licenses()
-    if licenses:
-      before = len(candidates)
-      candidates = [r for r in candidates if self._license_accepted(licenses.get(r['pmcid']))]
-      print(f'{before - len(candidates):,} candidates have a license that is not accepted and are skipped.')
+    done, candidates = self._remaining_candidates(open_access_only)
     print(f'{len(candidates):,} articles to download ({len(done):,} already done), {workers} at a time, '
           f'starting at {start_requests_per_second} requests per second (at most {max_requests_per_second}).')
 
@@ -482,6 +523,118 @@ class BackfillDownloader:
             'they are not recorded and will be tried again in the next run.')
     return self.download_stats()
 
+  def _remaining_candidates(self, open_access_only=True):
+    done = self._done_pmids()
+    candidates = [r for r in _read_jsonl(os.path.join(self.folder, 'prefetch', 'prefetch_*.jsonl'))
+                  if r['status'] == 'candidate' and r['pmid'] not in done]
+    if open_access_only:
+      open_access = self.list_open_access()
+      before = len(candidates)
+      candidates = [r for r in candidates if r['pmcid'] in open_access]
+      print(f'{before - len(candidates):,} candidates are not open access and are skipped.')
+    licenses = self._known_licenses()
+    if licenses:
+      before = len(candidates)
+      candidates = [r for r in candidates if self._license_accepted(licenses.get(r['pmcid']))]
+      print(f'{before - len(candidates):,} candidates have a license that is not accepted and are skipped.')
+    return done, candidates
+
+  # ---------- 4b. Full texts from NCBI's bulk BioC-PMC files ----------
+
+  def download_from_bulk(self, workers=None, base_url=BULK_BIOC_URL, max_attempts=3):
+    """Get the full texts from NCBI's bulk BioC-PMC archives (the same BioC XML the BioC API serves, one file per
+    article, about 23 archives of 0.6-8.6 GB) instead of one API request per article. Each archive is streamed and
+    only the candidates' files are kept and processed with the same code as download(); nothing is stored but the
+    results. Stop it any time: processed articles are saved one by one, finished archives are not read again, and an
+    archive cut in the middle is read again from its start (its processed articles are skipped).
+    workers: processes for the text processing (default: every CPU). Candidates that are not in the archives (e.g.
+    articles added to PMC after the archives were made) are left for download()."""
+    done, candidates = self._remaining_candidates()
+    by_pmcid = {c['pmcid']: c for c in candidates}
+    by_archive = {}
+    for pmcid in by_pmcid:
+      by_archive.setdefault(_bulk_archive(pmcid), set()).add(pmcid)
+    state_path = os.path.join(self.folder, 'bulk', 'state.json')
+    state = json.load(open(state_path)) if os.path.exists(state_path) else {'done_archives': []}
+    todo = [a for a in sorted(by_archive) if a not in state['done_archives']]
+    workers = workers if workers is not None else (os.cpu_count() or 1)
+    print(f'{len(candidates):,} articles to get ({len(done):,} already done), from {len(todo)} bulk archives; '
+          f'text processing in {max(workers, 1)} process(es).')
+
+    writer = _PartWriter(os.path.join(self.folder, 'articles'), 'articles', self.part_size, sync_seconds=10)
+    pool = None
+    if workers > 0:
+      pool = cf.ProcessPoolExecutor(max_workers=workers, initializer=_bulk_worker_init, initargs=(self._crd_kwargs,))
+    found_total = 0
+    try:
+      for archive in todo:
+        wanted = by_archive[archive]
+        for attempt in range(max_attempts):
+          try:
+            found = self._read_bulk_archive(base_url + archive, wanted, by_pmcid, writer, pool, workers)
+            break
+          except (requests.RequestException, EOFError, OSError, tarfile.ReadError) as e:
+            if attempt == max_attempts - 1:
+              raise
+            print(f'{archive}: the download was cut ({type(e).__name__}); reading it again from the start.')
+            wanted = wanted - self._done_pmids()
+            time.sleep(30 * (attempt + 1))
+        found_total += found
+        missing = len(wanted) - found
+        print(f'{archive}: {found:,} articles processed' + (f'; {missing:,} not in the archive (left for download())' if missing > 0 else '') + '.')
+        state['done_archives'].append(archive)
+        writer._sync() if writer.fh is not None else None
+        with open(state_path + '.tmp', 'w') as fh:
+          json.dump(state, fh)
+        os.replace(state_path + '.tmp', state_path)
+    finally:
+      if pool is not None:
+        pool.shutdown(wait=True, cancel_futures=True)
+      writer.close()
+    return self.download_stats()
+
+  def _read_bulk_archive(self, url, wanted, by_pmcid, writer, pool, workers):
+    name = url.rsplit('/', 1)[-1]
+    response = requests.get(url, stream=True, timeout=120, headers=HEADERS)
+    response.raise_for_status()
+    total = int(response.headers.get('Content-Length') or 0) or None
+    bar = tqdm(total=total, unit='B', unit_scale=True, desc=name.split('_')[0])
+    pending = set()
+    found = 0
+
+    def drain(limit):
+      nonlocal pending
+      while len(pending) > limit:
+        finished, pending = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
+        for future in finished:
+          writer.write(future.result())
+
+    try:
+      with tarfile.open(fileobj=_CountingReader(response.raw, bar), mode='r|gz') as tar:
+        for member in tar:
+          if not member.isfile():
+            continue
+          pmcid = os.path.basename(member.name).split('.')[0]
+          if pmcid not in wanted:
+            continue
+          xml = tar.extractfile(member).read()
+          c = by_pmcid[pmcid]
+          found += 1
+          if pool is None:
+            status, outcome = self.crd._process_article(c['pmid'], c['id_mapping'], metadata=c.get('metadata'), bioc_xml=xml)
+            writer.write(_article_record(c['pmid'], pmcid, status, outcome, source='bulk'))
+          else:
+            pending.add(pool.submit(_bulk_worker, (c['pmid'], pmcid, c['id_mapping'], c.get('metadata'), xml)))
+            drain(workers * 4)
+          bar.set_postfix(articles=found, refresh=False)
+      drain(0)
+    finally:
+      for future in pending:
+        future.cancel()
+      bar.close()
+      response.close()
+    return found
+
   def _download_one(self, c):
     _thread_state.transient = False
     try:
@@ -490,10 +643,7 @@ class BackfillDownloader:
       status, outcome = 'er', {'pmcid': c['pmcid'], 'error': f'{type(e).__name__}: {e}'}
     if status == 'er' and getattr(_thread_state, 'transient', False):
       return None
-    record = {'pmid': c['pmid'], 'pmcid': c['pmcid'], 'status': status, 'record': outcome if status == 'ok' else None}
-    if status == 'er':
-      record['reason'] = 'failed'  # a real failure (not a rate limit); older versions did not write this field
-    return record
+    return _article_record(c['pmid'], c['pmcid'], status, outcome)
 
   def _latest_records(self):
     latest = {}

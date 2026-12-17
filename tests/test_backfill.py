@@ -443,3 +443,97 @@ def test_batched_writer_syncs_rarely_but_keeps_everything(tmp_path, monkeypatch)
     w.write({'pmid': str(i)})
   assert len(syncs) >= 5
   w.close()
+
+
+def make_archive(names):
+  import io, tarfile
+  buf = io.BytesIO()
+  with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+    for name in names:
+      data = f'<collection><document><id>{name[3:]}</id></document></collection>'.encode()
+      info = tarfile.TarInfo(name + '.xml')
+      info.size = len(data)
+      tar.addfile(info, io.BytesIO(data))
+  return buf.getvalue()
+
+
+def fake_bulk(archives, requested):
+  import io
+  def get(url, stream=False, timeout=None, headers=None, params=None):
+    if params is not None:                                   # the open-access listing
+      return fake_bucket(['PMC2', 'PMC6', 'PMC8'])(url, params, headers, timeout)
+    name = url.rsplit('/', 1)[-1]
+    requested.append(name)
+    class R:
+      status_code = 200
+      def __init__(self, data):
+        self.raw, self.headers = io.BytesIO(data), {'Content-Length': str(len(data))}
+      def raise_for_status(self):
+        pass
+      def close(self):
+        pass
+    return R(archives[name])
+  return get
+
+
+def test_bulk_archive_names():
+  assert bf._bulk_archive('PMC2') == 'PMC000XXXXX_xml_ascii.tar.gz'
+  assert bf._bulk_archive('PMC2999999') == 'PMC000XXXXX_xml_ascii.tar.gz'
+  assert bf._bulk_archive('PMC3000000') == 'PMC030XXXXX_xml_ascii.tar.gz'
+  assert bf._bulk_archive('PMC12008858') == 'PMC120XXXXX_xml_ascii.tar.gz'
+  assert bf._bulk_archive('PMC13512345') == 'PMC135XXXXX_xml_ascii.tar.gz'
+
+
+def test_bulk_keeps_only_candidates_and_does_not_read_finished_archives_again(downloader, monkeypatch):
+  requested = []
+  archive = make_archive(['PMC1', 'PMC2', 'PMC5', 'PMC6'])  # PMC8 is missing; PMC1 and PMC5 are not candidates
+  monkeypatch.setattr(bf.requests, 'get', fake_bulk({'PMC000XXXXX_xml_ascii.tar.gz': archive}, requested))
+  downloader.collect_pmids()
+  downloader.prefetch()
+  seen = []
+  def process(pmid, mapping, metadata=None, bioc_xml=None):
+    seen.append((mapping['pmcid'], bioc_xml))
+    return 'ok', ok_record(mapping['pmcid'])
+  downloader.crd._process_article = process
+  assert downloader.download_from_bulk(workers=0) == {'ok': 2}
+  assert sorted(p for p, _ in seen) == ['PMC2', 'PMC6']
+  assert all(b'<id>' in xml for _, xml in seen)            # the archive's XML is passed on, not downloaded again
+  records = list(bf._read_jsonl(os.path.join(downloader.folder, 'articles', 'articles_*.jsonl')))
+  assert all(r['source'] == 'bulk' for r in records)
+  requested.clear()
+  downloader.download_from_bulk(workers=0)
+  assert requested == []                                     # finished archive: not read again
+  left = []
+  downloader.crd._process_article = lambda pmid, m, metadata=None, bioc_xml=None: (left.append((m['pmcid'], bioc_xml)) or ('ok', ok_record(m['pmcid'])))
+  downloader.download()                                      # the missing one comes from the API
+  assert left == [('PMC8', None)]
+
+
+def test_bulk_resumes_after_interruption_inside_an_archive(downloader, monkeypatch):
+  requested = []
+  archive = make_archive(['PMC2', 'PMC6', 'PMC8'])
+  monkeypatch.setattr(bf.requests, 'get', fake_bulk({'PMC000XXXXX_xml_ascii.tar.gz': archive}, requested))
+  downloader.collect_pmids()
+  downloader.prefetch()
+  def process(pmid, mapping, metadata=None, bioc_xml=None):
+    if mapping['pmcid'] == 'PMC6':
+      raise KeyboardInterrupt
+    return 'ok', ok_record(mapping['pmcid'])
+  downloader.crd._process_article = process
+  with pytest.raises(KeyboardInterrupt):
+    downloader.download_from_bulk(workers=0)
+  assert downloader._done_pmids() == {'102'}                # PMC2 was saved before the stop
+  seen = []
+  downloader.crd._process_article = lambda pmid, m, metadata=None, bioc_xml=None: (seen.append(m['pmcid']) or ('ok', ok_record(m['pmcid'])))
+  downloader.download_from_bulk(workers=0)
+  assert sorted(seen) == ['PMC6', 'PMC8'] and len(requested) == 2   # same archive read again, PMC2 skipped
+
+
+def test_bulk_text_processing_in_worker_processes(downloader, monkeypatch):
+  requested = []
+  archive = make_archive(['PMC2', 'PMC6', 'PMC8'])
+  monkeypatch.setattr(bf.requests, 'get', fake_bulk({'PMC000XXXXX_xml_ascii.tar.gz': archive}, requested))
+  downloader.collect_pmids()
+  downloader.prefetch()
+  stats = downloader.download_from_bulk(workers=2)           # the real processing code, in 2 processes
+  assert sum(stats.values()) == 3                            # every article recorded (these tiny files have no cases)

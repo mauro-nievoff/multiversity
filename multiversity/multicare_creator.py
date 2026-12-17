@@ -1206,11 +1206,12 @@ class CaseReportDownloader():
         with open(file_path, 'w') as f:
           json.dump(outcome_json, f)
 
-  def _process_article(self, pmid, id_mapping, metadata = None):
+  def _process_article(self, pmid, id_mapping, metadata = None, bioc_xml = None):
 
     '''Downloads and processes one article. Returns (status, outcome_json), where status is 'ok', 'er' (no PMC version,
     an API error or a license that is not accepted) or 'empty' (the article has no cases).
-    metadata: the article_metadata dict if it was already read (e.g. from a batch of PubMed records); otherwise it is read here.'''
+    metadata: the article_metadata dict if it was already read (e.g. from a batch of PubMed records); otherwise it is read here.
+    bioc_xml: the article's BioC XML (ascii) if it was already obtained (e.g. from NCBI's bulk BioC-PMC files); otherwise it is downloaded.'''
 
     pmcid = id_mapping.get('pmcid', 'x')
     case_report = None
@@ -1228,7 +1229,7 @@ class CaseReportDownloader():
 
     if metadata:
       try:
-        cr = self._get_case_report(pmcid)
+        cr = self._get_case_report(pmcid, content = bioc_xml)
         if cr:
           case_report = cr
         else:
@@ -1390,16 +1391,20 @@ class CaseReportDownloader():
 
   ### Methods used to Get the Case Reports
 
-  def _get_case_report(self, article_id):
+  def _get_case_report(self, article_id, content = None):
 
-    '''Method used to get the text from the article content given an article id.'''
+    '''Method used to get the text from the article content given an article id.
+    content: the article's BioC XML (ascii), if already available; otherwise it is downloaded from the BioC API.'''
 
-    url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_xml/{article_id}/ascii"
-    r = _http_get(url)
-    if str(r) != '<Response [200]>':
+    if content is None:
+      url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_xml/{article_id}/ascii"
+      r = _http_get(url)
+      if str(r) == '<Response [200]>':
+        content = r.content
+    if content is None:
       pass
     else:
-      soup = BeautifulSoup(r.content, 'xml')
+      soup = BeautifulSoup(content, 'xml')
       article_dict = {}
       article_dict['pmcid'] = 'PMC' + soup.find('id').text
       article_dict['title'] = soup.find('infon', {'key': 'section_type'}, string = 'TITLE').parent.find('text').text
