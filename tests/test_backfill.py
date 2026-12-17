@@ -457,22 +457,41 @@ def make_archive(names):
   return buf.getvalue()
 
 
-def fake_bulk(archives, requested):
-  import io
+def fake_bulk(archives, requested, break_after=None, support_range=True):
+  """A fake NCBI server. break_after: cut every response after that many bytes (like a broken connection)."""
+  import io, urllib3
   def get(url, stream=False, timeout=None, headers=None, params=None):
     if params is not None:                                   # the open-access listing
       return fake_bucket(['PMC2', 'PMC6', 'PMC8'])(url, params, headers, timeout)
     name = url.rsplit('/', 1)[-1]
-    requested.append(name)
+    requested.append((name, (headers or {}).get('Range')))
+    data = archives[name]
+    start = 0
+    rng = (headers or {}).get('Range')
+    if rng and support_range:
+      start = int(rng.split('=')[1].rstrip('-'))
+    class Raw:
+      def __init__(self, body):
+        self.body, self.sent = io.BytesIO(body), 0
+      def read(self, size=-1):
+        if break_after is not None and self.sent >= break_after:
+          raise urllib3.exceptions.ProtocolError('Connection broken: IncompleteRead')
+        n = size if size and size > 0 else 1 << 30
+        if break_after is not None:
+          n = min(n, break_after - self.sent)
+        chunk = self.body.read(n)
+        self.sent += len(chunk)
+        return chunk
     class R:
-      status_code = 200
-      def __init__(self, data):
-        self.raw, self.headers = io.BytesIO(data), {'Content-Length': str(len(data))}
+      def __init__(self):
+        self.status_code = 206 if start else 200
+        self.raw = Raw(data[start:])
+        self.headers = {'Content-Length': str(len(data) - start)}
       def raise_for_status(self):
         pass
       def close(self):
         pass
-    return R(archives[name])
+    return R()
   return get
 
 
@@ -537,3 +556,78 @@ def test_bulk_text_processing_in_worker_processes(downloader, monkeypatch):
   downloader.prefetch()
   stats = downloader.download_from_bulk(workers=2)           # the real processing code, in 2 processes
   assert sum(stats.values()) == 3                            # every article recorded (these tiny files have no cases)
+
+
+def big_archive(n=400):
+  import io, os as _os, tarfile
+  buf = io.BytesIO()
+  with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+    for name in ['PMC2', 'PMC6', 'PMC8'] + [f'PMC{1000 + i}' for i in range(n)]:
+      data = f'<collection><document><id>{name[3:]}</id></document></collection>'.encode() + _os.urandom(200)
+      info = tarfile.TarInfo(name + '.xml')
+      info.size = len(data)
+      tar.addfile(info, io.BytesIO(data))
+  return buf.getvalue()
+
+
+@pytest.mark.parametrize('support_range', [True, False])
+def test_broken_connection_continues_where_it_stopped(downloader, monkeypatch, support_range):
+  requested = []
+  archive = big_archive()
+  cut = len(archive) // 4
+  monkeypatch.setattr(bf.time, 'sleep', lambda s: None)
+  monkeypatch.setattr(bf.requests, 'get', fake_bulk({'PMC000XXXXX_xml_ascii.tar.gz': archive}, requested,
+                                                    break_after=cut, support_range=support_range))
+  downloader.collect_pmids()
+  downloader.prefetch()
+  downloader.crd._process_article = lambda pmid, m, metadata=None, bioc_xml=None: ('ok', ok_record(m['pmcid']))
+  if not support_range:   # every response breaks after `cut` bytes from its start, so skipping cannot get further
+    with pytest.raises(Exception):
+      downloader.download_from_bulk(workers=0)
+    return
+  assert downloader.download_from_bulk(workers=0) == {'ok': 3}
+  ranges = [r for _, r in requested if r]
+  assert len(ranges) >= 3 and ranges[0] == f'bytes={cut}-'  # each reconnect asks only for the rest of the file
+
+
+def test_server_without_range_support_skips_what_was_read(monkeypatch):
+  import io
+  data = bytes(range(256)) * 100
+  calls = []
+  class R:
+    def __init__(self, headers):
+      calls.append(headers.get('Range'))
+      self.status_code = 200                                 # ignores Range: sends the whole file
+      self.raw = io.BytesIO(data)
+      self.headers = {'Content-Length': str(len(data))}
+      self.first = len(calls) == 1
+    def raise_for_status(self):
+      pass
+    def close(self):
+      pass
+  responses = []
+  def get(url, stream=False, timeout=None, headers=None):
+    r = R(headers)
+    if r.first:   # the first connection breaks after 1,000 bytes
+      raw = r.raw
+      class Broken:
+        sent = 0
+        def read(self, size=-1):
+          if Broken.sent >= 1000:
+            raise bf.urllib3.exceptions.ProtocolError('broken')
+          chunk = raw.read(min(size if size > 0 else 1000, 1000 - Broken.sent))
+          Broken.sent += len(chunk)
+          return chunk
+      r.raw = Broken()
+    responses.append(r)
+    return r
+  monkeypatch.setattr(bf.requests, 'get', get)
+  monkeypatch.setattr(bf.time, 'sleep', lambda s: None)
+  stream = bf._ResumableStream('https://example.org/x.tar.gz')
+  out = b''
+  while True:
+    chunk = stream.read(700)
+    if not chunk:
+      break
+    out += chunk
+  assert out == data and calls == [None, 'bytes=1000-']

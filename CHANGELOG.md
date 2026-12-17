@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.1
+
+### Fixed
+- Backfill bulk download: a broken connection in the middle of an archive (urllib3 `ProtocolError`, `IncompleteRead`) stopped the run. The download now continues from the byte where it stopped (HTTP Range), so the archive is not read again from its start; up to 20 reconnects per archive.
+
 ## 2.3.0
 
 ### Added

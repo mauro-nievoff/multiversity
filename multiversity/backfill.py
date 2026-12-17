@@ -18,6 +18,7 @@ Requests are sequential (the Entrez module keeps them under NCBI's limit of 10 p
 import concurrent.futures as cf
 import glob
 import gzip
+import http.client
 import json
 import os
 import re
@@ -26,9 +27,11 @@ import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter, deque
 
 import requests
+import urllib3
 
 from Bio import Entrez
 from tqdm.auto import tqdm
@@ -253,16 +256,68 @@ def _article_record(pmid, pmcid, status, outcome, source=None):
   return record
 
 
-class _CountingReader:
-  """Wraps a stream and reports how many bytes were read (for the progress bar)."""
+class _ResumableStream:
+  """A file-like view of a large HTTP download that survives broken connections: when the connection breaks, it asks
+  the server for the rest of the file from the byte where it stopped (HTTP Range) and carries on, so the reader (here,
+  the gzip and tar decoders) never notices. If the server ignores Range, the bytes already read are skipped."""
 
-  def __init__(self, raw, bar):
-    self.raw, self.bar = raw, bar
+  ERRORS = (requests.RequestException, urllib3.exceptions.HTTPError, OSError, http.client.HTTPException)
+
+  def __init__(self, url, bar=None, max_reconnects=20, timeout=120):
+    self.url, self.bar, self.max_reconnects, self.timeout = url, bar, max_reconnects, timeout
+    self.pos, self.reconnects = 0, 0
+    self.response = self._open(0)
+    self.total = int(self.response.headers.get('Content-Length') or 0) or None
+    if bar is not None and self.total:
+      bar.total = self.total
+      bar.refresh()
+
+  def _open(self, start):
+    headers = dict(HEADERS)
+    if start:
+      headers['Range'] = f'bytes={start}-'
+    response = requests.get(self.url, stream=True, timeout=self.timeout, headers=headers)
+    response.raise_for_status()
+    if start and response.status_code != 206:  # Range not supported: skip what was already read
+      skipped = 0
+      while skipped < start:
+        chunk = response.raw.read(min(1 << 20, start - skipped))
+        if not chunk:
+          raise EOFError('the server sent less than before')
+        skipped += len(chunk)
+    return response
 
   def read(self, size=-1):
-    data = self.raw.read(size)
-    self.bar.update(len(data))
+    while True:
+      try:
+        data = self.response.raw.read(size)
+        if data or size == 0 or self.total is None or self.pos >= self.total:
+          break
+        raise EOFError(f'connection closed at byte {self.pos:,} of {self.total:,}')
+      except (*self.ERRORS, EOFError) as e:
+        if self.reconnects >= self.max_reconnects:
+          raise
+        self.reconnects += 1
+        try:
+          self.response.close()
+        except Exception:
+          pass
+        time.sleep(min(60, 5 * self.reconnects))
+        print(f'  Connection broken ({type(e).__name__}); continuing from byte {self.pos:,} (reconnect {self.reconnects}).')
+        try:
+          self.response = self._open(self.pos)
+        except self.ERRORS:
+          continue
+    self.pos += len(data)
+    if self.bar is not None:
+      self.bar.update(len(data))
     return data
+
+  def close(self):
+    try:
+      self.response.close()
+    except Exception:
+      pass
 
 
 class BackfillDownloader:
@@ -573,7 +628,7 @@ class BackfillDownloader:
           try:
             found = self._read_bulk_archive(base_url + archive, wanted, by_pmcid, writer, pool, workers)
             break
-          except (requests.RequestException, EOFError, OSError, tarfile.ReadError) as e:
+          except (*_ResumableStream.ERRORS, EOFError, tarfile.ReadError, zlib.error) as e:
             if attempt == max_attempts - 1:
               raise
             print(f'{archive}: the download was cut ({type(e).__name__}); reading it again from the start.')
@@ -595,10 +650,8 @@ class BackfillDownloader:
 
   def _read_bulk_archive(self, url, wanted, by_pmcid, writer, pool, workers):
     name = url.rsplit('/', 1)[-1]
-    response = requests.get(url, stream=True, timeout=120, headers=HEADERS)
-    response.raise_for_status()
-    total = int(response.headers.get('Content-Length') or 0) or None
-    bar = tqdm(total=total, unit='B', unit_scale=True, desc=name.split('_')[0])
+    bar = tqdm(total=None, unit='B', unit_scale=True, desc=name.split('_')[0])
+    stream = _ResumableStream(url, bar)
     pending = set()
     found = 0
 
@@ -610,7 +663,7 @@ class BackfillDownloader:
           writer.write(future.result())
 
     try:
-      with tarfile.open(fileobj=_CountingReader(response.raw, bar), mode='r|gz') as tar:
+      with tarfile.open(fileobj=stream, mode='r|gz') as tar:
         for member in tar:
           if not member.isfile():
             continue
@@ -632,7 +685,7 @@ class BackfillDownloader:
       for future in pending:
         future.cancel()
       bar.close()
-      response.close()
+      stream.close()
     return found
 
   def _download_one(self, c):
