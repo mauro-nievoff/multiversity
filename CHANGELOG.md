@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.2
+
+### Changed
+- Image dataset: figure cropping, the CPU-bound part, now runs in one process per CPU (`image_processing_workers`, default: every CPU). Worker processes get only the cropping settings, never a copy of the dataset in memory (forkserver/spawn, not fork). Output is identical to the sequential version. Figure downloads default to `max(8, 2 × CPUs)` threads.
+- Stopping the image step no longer waits for the rest of the batch's downloads.
+
 ## 2.3.1
 
 ### Fixed
