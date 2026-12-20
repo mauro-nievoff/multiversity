@@ -71,6 +71,25 @@ def _read_jsonl_df(path):
           continue
   return pd.DataFrame(rows)
 
+def _release_memory(label = None):
+  """Collects garbage and gives freed memory back to the system (so the classifier subprocesses have room),
+  then prints how much the process still uses."""
+  import gc
+  gc.collect()
+  try:
+    import ctypes
+    ctypes.CDLL('libc.so.6').malloc_trim(0)
+  except Exception:
+    pass
+  if label:
+    try:
+      with open('/proc/self/status') as fh:
+        rss = next(int(l.split()[1]) for l in fh if l.startswith('VmRSS:')) / 1024 ** 2
+      print(f'Memory in use {label}: {rss:.1f} GB')
+    except Exception:
+      pass
+
+
 def _gpu_available():
   try:
     import torch
@@ -242,6 +261,10 @@ class MulticareCreator():
     self.cp.create_subcaption_dataset(csv_path = self.caption_df_path)
     self.cp.label_dataset =self._label_dataset_fix(self.cp.label_dataset)
     self.cp.label_dataset.to_csv(self.caption_df_path, index = False)
+    for attribute in ('case_reports', 'captions', 'subcaption_dicts'):  # a second copy of every article; only label_dataset is used later
+      if hasattr(self.cp, attribute):
+        setattr(self.cp, attribute, None)
+    _release_memory('after preparing the captions')
 
     # Images are downloaded and preprocessed
     if image_checkpoint_dir:
@@ -254,6 +277,8 @@ class MulticareCreator():
 
     # Files are reorganized and their contents are completed
     self._manage_dataset_files()
+    self.crd.dataset = None  # written to the dataset files; not used again
+    _release_memory('after writing the dataset files')
     self._filter_images_dataset_by_download_status()
     self._add_image_metadata()
     self._apply_caption_labeler()
@@ -262,6 +287,8 @@ class MulticareCreator():
     # The updated df is saved and temporary files are removed
     self._seed_classifier_checkpoint()  # keep the predictions of an earlier, interrupted run before the file is overwritten
     self.caption_df.to_csv(f'{self.crd.main_folder}/captions_and_labels.csv', index = False)
+    self.cp = None  # its data is in caption_df now
+    _release_memory('before classifying the images')
     self.classify_medical_images()
     for col in ['gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification']:
       if col in self.caption_df.columns:
@@ -879,6 +906,8 @@ class MulticareCreator():
 
     self.pmcid_list = list(self.mdc.full_metadata['article_id'])
     self.start_year = str(int(sorted(self.mdc.year_list)[-1]) + negative_year_correction)
+    self.mdc = None  # only its article ids and years are needed; the rest of the previous version is read from its files later
+    _release_memory('after reading the previous version')
     self.end_year = str(int(datetime.now().date().strftime("%Y")) + 1)
     self.classify_in_subprocess = classify_in_subprocess
     if prebuilt_case_reports:

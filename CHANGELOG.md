@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.3
+
+### Fixed
+- Update: lower memory use, so a large update (the 2005–2025 backfill, 225K new articles) fits in a 12.7 GB Colab runtime. The previous version's loaded data is released once its article ids and years are read; the caption preprocessor's second copy of every article is released once the captions are prepared; the articles are released once the dataset files are written; freed memory is returned to the system before the classifier subprocesses start. Memory in use is printed at these points.
+
 ## 2.3.2
 
 ### Changed
