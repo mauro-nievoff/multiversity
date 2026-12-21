@@ -71,6 +71,11 @@ def _read_jsonl_df(path):
           continue
   return pd.DataFrame(rows)
 
+_DRIVE_DISCONNECTED = ('Google Drive stopped answering ({path}). Nothing is lost: the image splits restored so far stay on '
+                       'this machine. Restart the session (Runtime > Restart session, not "Disconnect and delete runtime") '
+                       'and run all again; Drive is mounted again and the restore continues with the next split.')
+
+
 def _release_memory(label = None):
   """Collects garbage and gives freed memory back to the system (so the classifier subprocesses have room),
   then prints how much the process still uses."""
@@ -319,28 +324,47 @@ class MulticareCreator():
     os.replace(target + '.tmp', target)  # a zip on the checkpoint folder is always complete
     os.remove(local_zip)
 
-  def _restore_image_chunks(self, checkpoint_dir):
+  def _restore_image_chunks(self, checkpoint_dir, attempts = 6, wait = 30):
 
-    '''Unzips the image splits saved in checkpoint_dir that are not on this machine yet (e.g. after a runtime change).'''
+    '''Unzips the image splits saved in checkpoint_dir that are not on this machine yet (e.g. after a runtime change).
+    Each split is copied and unzipped on its own, so a stop only repeats the split in progress. If Google Drive drops
+    the connection (OSError, e.g. "Transport endpoint is not connected"), the copy is tried again after a pause.'''
 
     if not os.path.isdir(checkpoint_dir):
       return
     split_root = os.path.join(self.images_folder, 'data_splits')
-    chunks = sorted(f for f in os.listdir(checkpoint_dir) if f.endswith('.zip'))
-    restored = 0
-    for chunk in chunks:
+    chunks = None
+    for attempt in range(attempts):
+      try:
+        chunks = sorted(f for f in os.listdir(checkpoint_dir) if f.endswith('.zip'))
+        break
+      except OSError:
+        time.sleep(wait)
+    if chunks is None:
+      raise RuntimeError(_DRIVE_DISCONNECTED.format(path = checkpoint_dir))
+    todo = [c for c in chunks if not os.path.exists(os.path.join(split_root, c[:-4], '.done'))]
+    if todo:
+      print(f'Restoring {len(todo)} of {len(chunks)} finished image splits from {checkpoint_dir} (the others are already on this machine).')
+    for chunk in tqdm(todo, unit = 'split', disable = not todo):
       name = chunk[:-4]
-      if os.path.exists(os.path.join(split_root, name, '.done')):
-        continue
       local_zip = os.path.join(self.main_folder, f'.{chunk}')
-      shutil.copy2(os.path.join(checkpoint_dir, chunk), local_zip)  # one large copy is much faster than many small files
+      for attempt in range(attempts):
+        try:
+          shutil.copyfile(os.path.join(checkpoint_dir, chunk), local_zip)  # one large copy is much faster than many small files
+          break
+        except OSError as e:
+          if os.path.exists(local_zip):
+            os.remove(local_zip)
+          if attempt == attempts - 1:
+            raise RuntimeError(_DRIVE_DISCONNECTED.format(path = checkpoint_dir)) from e
+          print(f'  Google Drive did not answer while copying {chunk} ({e.strerror or e}); trying again in {wait} s.')
+          time.sleep(wait)
       shutil.rmtree(os.path.join(split_root, name), ignore_errors = True)
       with zipfile.ZipFile(local_zip) as zf:
         zf.extractall(split_root)
       os.remove(local_zip)
-      restored += 1
     if chunks:
-      print(f'Image checkpoints: {len(chunks)} finished splits on {checkpoint_dir}, {restored} restored to this machine.')
+      print(f'Image checkpoints: {len(chunks)} finished splits on {checkpoint_dir}, {len(todo)} restored to this machine.')
 
   ### Auxiliary methods
 
