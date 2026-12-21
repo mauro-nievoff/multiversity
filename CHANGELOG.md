@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.4
+
+### Fixed
+- Restoring image splits from Google Drive: a dropped Drive connection (`OSError: [Errno 107] Transport endpoint is not connected`) stopped the update. Each copy is now tried again after a pause (up to 6 times); if Drive stays down, a clear message says to restart the session, and the splits already restored are kept. The step now shows a progress bar.
+
 ## 2.3.3
 
 ### Fixed
