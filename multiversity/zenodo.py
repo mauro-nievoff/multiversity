@@ -133,7 +133,8 @@ def _check(response, step):
   return response
 
 
-def create_new_version_draft(token, record_id, upload_dir, files_to_replace, version, publication_date, description=None):
+def create_new_version_draft(token, record_id, upload_dir, files_to_replace, version, publication_date, description=None,
+                             draft_id=None, quota_gb=50):
   """Create a draft of a new version of a published record, without publishing it.
 
   The draft starts with the files of record_id (imported, not re-uploaded); the files named in
@@ -141,31 +142,57 @@ def create_new_version_draft(token, record_id, upload_dir, files_to_replace, ver
   The version and publication date (and optionally the description) are updated.
   Returns the draft's web address, where it can be reviewed and published by hand.
   token needs the deposit:write and deposit:actions scopes.
+
+  Records hold 50 GB by default. If the new version is larger than quota_gb, nothing is uploaded: the draft is
+  created, the size it needs is printed, and you give the draft more storage on its Zenodo page; then call again
+  with draft_id (the number printed) and quota_gb (the storage you assigned). With draft_id, files already uploaded
+  with the right checksum are skipped, so an interrupted upload continues where it stopped.
   """
   session = new_session()
   session.headers.update({"Authorization": f"Bearer {token}", "Accept": "application/json"})
 
-  draft = _check(session.post(f"{ZENODO_API}/{record_id}/versions", timeout=120), "Creating the new version").json()
-  draft_id = draft["id"]
+  if draft_id is None:
+    draft = _check(session.post(f"{ZENODO_API}/{record_id}/versions", timeout=120), "Creating the new version").json()
+    draft_id = draft["id"]
+    print(f"Draft {draft_id} created.")
+    draft_api = f"{ZENODO_API}/{draft_id}/draft"
+    imported = _check(session.post(f"{draft_api}/actions/files-import", timeout=600), "Importing the previous files").json()
+    print(f"Imported {len(imported.get('entries', []))} files from version {record_id}.")
   draft_api = f"{ZENODO_API}/{draft_id}/draft"
-  print(f"Draft {draft_id} created.")
+  url = f"https://zenodo.org/uploads/{draft_id}"
+  entries = {e["key"]: e for e in _check(session.get(f"{draft_api}/files", timeout=120), "Listing the draft files").json().get("entries", [])}
 
-  imported = _check(session.post(f"{draft_api}/actions/files-import", timeout=600), "Importing the previous files").json()
-  existing = {entry["key"] for entry in imported.get("entries", [])}
-  print(f"Imported {len(existing)} files from version {record_id}.")
+  # Size of the new version: the files kept from the previous version plus the new ones
+  local_sizes = {key: os.path.getsize(os.path.join(upload_dir, key)) for key in files_to_replace}
+  kept = sum(e.get("size", 0) for key, e in entries.items() if key not in local_sizes)
+  total_gb = (kept + sum(local_sizes.values())) / 1e9
+  print(f"The new version needs {total_gb:.1f} GB.")
+  if total_gb > quota_gb:
+    need = int(total_gb) + 2
+    print(f"That is more than this draft's {quota_gb} GB, so nothing was uploaded yet.\n"
+          f"1. Open {url}\n"
+          f"2. In the Files section, give the draft more storage quota: at least {need} GB.\n"
+          f"3. Run this again with draft_id={draft_id!r} and quota_gb={need} (the storage you assigned).")
+    return url
 
+  local_md5 = {}
   for key in files_to_replace:
-    if key in existing:
+    entry = entries.get(key)
+    if entry is not None and entry.get("status") == "completed":
+      local_md5[key] = md5sum(os.path.join(upload_dir, key))
+      if str(entry.get("checksum", "")).replace("md5:", "") == local_md5[key]:
+        print(f"{key} is already uploaded.")
+        continue
+    if entry is not None:
       _check(session.delete(f"{draft_api}/files/{quote(key)}", timeout=120), f"Deleting {key}")
-  _check(session.post(f"{draft_api}/files", json=[{"key": key} for key in files_to_replace], timeout=120), "Registering the new files")
-  for key in files_to_replace:
+    _check(session.post(f"{draft_api}/files", json=[{"key": key}], timeout=120), f"Registering {key}")
     path = os.path.join(upload_dir, key)
-    print(f"Uploading {key} ({os.path.getsize(path) / 1e6:.1f} MB)...")
+    print(f"Uploading {key} ({local_sizes[key] / 1e6:.1f} MB)...")
     with open(path, "rb") as fh:
-      _check(session.put(f"{draft_api}/files/{quote(key)}/content", data=fh, headers={"Content-Type": "application/octet-stream"}, timeout=3600), f"Uploading {key}")
+      _check(session.put(f"{draft_api}/files/{quote(key)}/content", data=fh, headers={"Content-Type": "application/octet-stream"}, timeout=3600 * 6), f"Uploading {key}")
     committed = _check(session.post(f"{draft_api}/files/{quote(key)}/commit", timeout=600), f"Finishing {key}").json()
     remote_md5 = str(committed.get("checksum", "")).replace("md5:", "")
-    if remote_md5 and remote_md5 != md5sum(path):
+    if remote_md5 and remote_md5 != (local_md5.get(key) or md5sum(path)):
       raise ZenodoDownloadError(f"{key}: Zenodo's checksum {remote_md5} does not match the local file.")
 
   record = _check(session.get(draft_api, timeout=120), "Reading the draft").json()
@@ -176,7 +203,6 @@ def create_new_version_draft(token, record_id, upload_dir, files_to_replace, ver
     metadata["description"] = description
   body = {key: record[key] for key in ("access", "files", "pids", "custom_fields") if key in record}
   body["metadata"] = metadata
-  url = f"https://zenodo.org/uploads/{draft_id}"
   # Zenodo sometimes answers this update with an internal error (HTTP 500); retry, then try with the metadata alone.
   response = None
   for attempt, payload in enumerate([body, body, {"access": body.get("access"), "files": body.get("files"), "metadata": metadata}]):

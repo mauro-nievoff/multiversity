@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.5
+
+### Changed
+- Update: the previous version's images are added as hard links instead of copies (no extra ~10 GB of disk).
+- `release_check package`: zips are built one at a time, checked (file count) and only then renamed into place. With `--remove-images`, or automatically when the disk cannot hold the images and all the zips, each image folder is deleted once its zip is built. Running it again keeps the zips already built.
+- `create_new_version_draft(draft_id=None, quota_gb=50)`: if the new version is larger than the draft's storage quota, nothing is uploaded and it prints the size needed and what to do (give the draft more storage on Zenodo, then call again with `draft_id` and `quota_gb`). With `draft_id`, files already uploaded with the right checksum are skipped, so an interrupted upload continues.
+
 ## 2.3.4
 
 ### Fixed

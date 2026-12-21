@@ -116,6 +116,9 @@ def test_new_version_draft_replaces_only_named_files(tmp_path):
       if url.endswith('/commit'):
         key = url.split('/files/')[1].split('/')[0]
         return R(200, {'checksum': 'md5:' + hashlib.md5((tmp_path / key).read_bytes()).hexdigest()})
+      if method == 'get' and url.endswith('/draft/files'):
+        return R(200, {'entries': [{'key': k, 'size': 1000, 'status': 'completed', 'checksum': 'md5:old'}
+                                   for k in ['PMC1.zip', 'PMC2.zip', 'captions_and_labels.csv']]})
       if method == 'get':
         return R(200, {'metadata': {'title': 'MultiCaRe', 'version': '3.0.1'}, 'access': {'record': 'public'}, 'files': {'enabled': True}})
       return R(204 if method == 'delete' else 200)
@@ -144,6 +147,7 @@ def test_checksum_mismatch_after_upload_raises(tmp_path):
   ok = lambda payload=None, status=200: mock.Mock(status_code=status, json=lambda: payload or {}, text='')
   session.post.side_effect = lambda url, **kw: ok({'id': 1}, 201) if url.endswith('/versions') else ok({'entries': []}, 201) if 'files-import' in url else ok({'checksum': 'md5:0000'}) if url.endswith('/commit') else ok(status=201)
   session.put.return_value = ok()
+  session.get.side_effect = lambda url, **kw: ok({'entries': []})
   with mock.patch.object(zen.requests, 'Session', return_value=session):
     with pytest.raises(zen.ZenodoDownloadError, match='does not match'):
       zen.create_new_version_draft('T', '5', str(tmp_path), ['captions_and_labels.csv'], '3.1', '2026-12-14')
@@ -179,3 +183,60 @@ def test_display_example_before_create_dataset_explains(capsys):
   mdc = MedicalDatasetCreator.__new__(MedicalDatasetCreator)
   mdc.display_example()
   assert 'create_dataset' in capsys.readouterr().out
+
+
+def fake_draft_session(tmp_path, entries, calls):
+  class R:
+    def __init__(self, status, payload=None):
+      self.status_code, self._payload, self.text = status, payload or {}, ''
+    def json(self):
+      return self._payload
+  def handler(method):
+    def _call(url, **kw):
+      calls.append((method, url.replace(zen.ZENODO_API, '')))
+      if method == 'post' and url.endswith('/versions'):
+        return R(201, {'id': 999})
+      if url.endswith('/actions/files-import'):
+        return R(201, {'entries': entries})
+      if method == 'get' and url.endswith('/draft/files'):
+        return R(200, {'entries': entries})
+      if url.endswith('/commit'):
+        key = url.split('/files/')[1].split('/')[0]
+        return R(200, {'checksum': 'md5:' + hashlib.md5((tmp_path / key).read_bytes()).hexdigest()})
+      if method == 'get':
+        return R(200, {'metadata': {'title': 'MultiCaRe'}, 'access': {}, 'files': {'enabled': True}})
+      return R(204 if method == 'delete' else 200)
+    return _call
+  session = mock.Mock()
+  session.headers = {}
+  for m in ['post', 'put', 'get', 'delete']:
+    setattr(session, m, handler(m))
+  return session
+
+
+def test_draft_larger_than_its_quota_uploads_nothing_and_says_what_to_do(tmp_path, capsys):
+  (tmp_path / 'PMC1.zip').write_bytes(PMC1)
+  entries = [{'key': 'PMC1.zip', 'size': 10, 'status': 'completed', 'checksum': 'md5:old'},
+             {'key': 'PMC2.zip', 'size': 60 * 10 ** 9, 'status': 'completed', 'checksum': 'md5:x'}]   # 60 GB kept
+  calls = []
+  with mock.patch.object(zen.requests, 'Session', return_value=fake_draft_session(tmp_path, entries, calls)):
+    url = zen.create_new_version_draft('T', '5', str(tmp_path), ['PMC1.zip'], '3.2', '2026-12-22')
+  out = capsys.readouterr().out
+  assert url == 'https://zenodo.org/uploads/999'
+  assert "draft_id=999" in out and 'quota_gb=62' in out
+  assert not any(m in ('put', 'delete') for m, _ in calls)                 # nothing uploaded or deleted
+
+
+def test_resumed_draft_skips_files_already_uploaded(tmp_path):
+  (tmp_path / 'PMC1.zip').write_bytes(PMC1)
+  (tmp_path / 'captions_and_labels.csv').write_bytes(CSV)
+  done_md5 = hashlib.md5(PMC1).hexdigest()
+  entries = [{'key': 'PMC1.zip', 'size': len(PMC1), 'status': 'completed', 'checksum': 'md5:' + done_md5},
+             {'key': 'captions_and_labels.csv', 'size': 5, 'status': 'completed', 'checksum': 'md5:old'}]
+  calls = []
+  with mock.patch.object(zen.requests, 'Session', return_value=fake_draft_session(tmp_path, entries, calls)):
+    zen.create_new_version_draft('T', '5', str(tmp_path), ['PMC1.zip', 'captions_and_labels.csv'], '3.2', '2026-12-22',
+                                 draft_id=999, quota_gb=100)
+  uploads = [u for m, u in calls if m == 'put' and u.endswith('/content')]
+  assert uploads == ['/999/draft/files/captions_and_labels.csv/content']    # PMC1.zip was already there
+  assert not any(u.endswith('/versions') for _, u in calls)                 # the same draft, not a new one

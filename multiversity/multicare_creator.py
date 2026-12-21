@@ -1024,7 +1024,7 @@ class MulticareCreator():
 
   def _copy_previous_images(self, previous_caption_df):
 
-    '''Method used to copy the images of the previous version unchanged (no re-encoding). Returns the files that were not found.'''
+    '''Method used to add the images of the previous version unchanged (no re-encoding), as hard links when possible. Returns the files that were not found.'''
 
     missing = []
     for file_name in tqdm(previous_caption_df['file']):
@@ -1033,7 +1033,10 @@ class MulticareCreator():
         continue
       source = self._image_path(self.previous_version_directory, file_name)
       if os.path.exists(source):
-        shutil.copy2(source, target)
+        try:
+          os.link(source, target)  # same bytes, no extra disk space (the previous version is about 10 GB)
+        except OSError:
+          shutil.copy2(source, target)  # different disk, or links not supported
       else:
         missing.append(file_name)
     return missing
