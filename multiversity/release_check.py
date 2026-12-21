@@ -227,28 +227,59 @@ def md5(path, chunk=1 << 20):
     return h.hexdigest()
 
 
-def package(new, out):
-    """Copy the flat files and build PMCn.zip whose entries start with 'PMCn/' (the layout of the published zips)."""
+def package(new, out, remove_images=False):
+    """Copy the flat files and build PMCn.zip whose entries start with 'PMCn/' (the layout of the published zips).
+    remove_images: delete each PMCn image folder from `new` as soon as its zip is written and checked, so packaging
+    needs room for only one zip at a time (the images are then only in the zips). Turned on automatically when the
+    disk does not have room for all the zips."""
     os.makedirs(out, exist_ok=True)
+    if not remove_images:
+        needed = sum(os.path.getsize(os.path.join(d, f)) for n in range(1, 10)
+                     for d, _, files in os.walk(os.path.join(new, f'PMC{n}')) for f in files)
+        free = shutil.disk_usage(out).free
+        if needed + 2e9 > free:
+            remove_images = True
+            print(f'The zips need {needed / 1e9:.1f} GB and the disk has {free / 1e9:.1f} GB free, so each image folder is '
+                  f'removed as soon as its zip is built (the images stay in the zips).', flush=True)
     for f in FLAT_FILES:
         shutil.copy2(os.path.join(new, f), os.path.join(out, f))
     for n in range(1, 10):
         name = f'PMC{n}'
+        folder = os.path.join(new, name)
+        target = os.path.join(out, f'{name}.zip')
+        if not os.path.isdir(folder):
+            if os.path.exists(target):
+                print(f'{name}.zip already built (its image folder was removed after zipping)', flush=True)
+                continue
+            raise FileNotFoundError(f'{folder} does not exist and {target} was not built')
+        expected = 0
         # root_dir=new + base_dir=name keeps the top folder inside the zip (PMC1/PMC10/...).
         # Images are already compressed, so ZIP_STORED is faster and barely larger.
-        with zipfile.ZipFile(os.path.join(out, f'{name}.zip'), 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as z:
-            for dirpath, dirnames, files in os.walk(os.path.join(new, name)):
+        with zipfile.ZipFile(target + '.tmp', 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+            for dirpath, dirnames, files in os.walk(folder):
                 dirnames.sort()
                 rel_dir = os.path.relpath(dirpath, new)
                 z.write(dirpath, rel_dir + '/')
                 for f in sorted(files):
                     z.write(os.path.join(dirpath, f), os.path.join(rel_dir, f))
-        print(f'built {name}.zip', flush=True)
+                    expected += 1
+        with zipfile.ZipFile(target + '.tmp') as z:
+            stored = sum(1 for i in z.infolist() if not i.is_dir())
+        if stored != expected:
+            raise RuntimeError(f'{name}.zip has {stored} files instead of {expected}; nothing was removed')
+        os.replace(target + '.tmp', target)
+        size = os.path.getsize(target) / 1e9
+        if remove_images:
+            shutil.rmtree(folder)
+            print(f'built {name}.zip ({expected:,} images, {size:.1f} GB); its image folder was removed', flush=True)
+        else:
+            print(f'built {name}.zip ({expected:,} images, {size:.1f} GB)', flush=True)
     with open(os.path.join(out, 'MD5SUMS.txt'), 'w') as m:
         for f in sorted(os.listdir(out)):
-            if f != 'MD5SUMS.txt':
+            if f != 'MD5SUMS.txt' and not f.endswith('.tmp'):
                 m.write(f'{md5(os.path.join(out, f))}  {f}\n')
-    print(f'Release files in {out}; checksums in MD5SUMS.txt (compare with Zenodo after upload).')
+    total = sum(os.path.getsize(os.path.join(out, f)) for f in os.listdir(out) if not f.endswith('.tmp')) / 1e9
+    print(f'Release files in {out} ({total:.1f} GB); checksums in MD5SUMS.txt (compare with Zenodo after upload).')
 
 
 def main():
@@ -262,6 +293,8 @@ def main():
     p = sub.add_parser('package')
     p.add_argument('--new', required=True)
     p.add_argument('--out', required=True)
+    p.add_argument('--remove-images', action='store_true',
+                   help='delete each PMCn image folder once its zip is written (needs room for one zip at a time)')
     a = ap.parse_args()
     if a.cmd == 'validate':
         report = validate(a.previous, a.new, a.licenses)
@@ -274,7 +307,7 @@ def main():
                 json.dump({'failed': n_fail, 'warnings': n_warn, 'checks': [{'status': st, 'check': c, 'detail': str(d)} for st, c, d in report.rows],
                            'summary': report.summary}, fh, indent=2, default=str)
         sys.exit(1 if report.failed else 0)
-    package(a.new, a.out)
+    package(a.new, a.out, remove_images=a.remove_images)
 
 
 if __name__ == '__main__':
