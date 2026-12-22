@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.1
+
+### Fixed
+- `classify_image_chunks`: the classifier now runs from the folder it was downloaded to, with the same models path as `classify_medical_images` (it failed on every batch). When a batch fails, it first tries two images on their own; if both fail, it stops at once with the classifier's error instead of searching for a bad image.
+
 ## 2.4.0
 
 ### Added
