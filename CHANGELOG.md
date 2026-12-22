@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0
+
+### Added
+- `classify_image_chunks(chunks_dir, checkpoint_path, ...)`: classifies the images inside the finished image splits on Drive one split at a time, without restoring or preparing the whole dataset. Predictions go to the same checkpoint that `classify_medical_images` resumes from. Finished splits are skipped without copying (a new session resumes within minutes); the next split is copied while the current one is classified; unreadable images are set aside (halving a failing batch to find them), and a classifier that keeps failing stops instead of setting everything aside. Little RAM is needed.
+- Backfill notebook: phase 2b is now this classification (GPU); merge, checks, packaging and Zenodo (phase 2c) can run on a CPU runtime once it is finished.
+
 ## 2.3.5
 
 ### Changed
