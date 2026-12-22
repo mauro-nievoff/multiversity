@@ -30,7 +30,8 @@ def setup(tmp_path, monkeypatch):
   monkeypatch.setattr(mcc, '_gpu_available', lambda: True)
   runs = []
 
-  def fake_run(cmd, capture_output=True, text=True):
+  def fake_run(cmd, capture_output=True, text=True, cwd=None):
+    assert cwd and os.path.exists(os.path.join(cwd, 'probe' if 'probe' in cmd[3] else '.')), cwd
     folder, output = cmd[3], cmd[5]
     files = sorted(os.listdir(folder))
     runs.append(files)
@@ -81,6 +82,19 @@ def test_a_classifier_that_always_fails_stops_instead_of_skipping_everything(set
   class Broken:
     returncode, stderr = 1, 'RuntimeError: CUDA error: out of memory'
   monkeypatch.setattr(mcc.subprocess, 'run', lambda *a, **k: Broken)
-  with pytest.raises(RuntimeError, match='keeps failing'):
+  with pytest.raises(RuntimeError, match='does not work on this runtime'):
     mcc.classify_image_chunks(str(chunks), str(checkpoint), work_dir=str(tmp / 'work'), batch_size=40)
-  assert open(str(checkpoint) + '.failed').read().split() == []             # none of them is marked as unreadable
+  failed = str(checkpoint) + '.failed'
+  assert not os.path.exists(failed) or open(failed).read().split() == []    # none of them is marked as unreadable
+
+
+def test_classifier_runs_from_its_own_folder(setup, monkeypatch):
+  chunks, checkpoint, runs, tmp = setup
+  seen = []
+  real = mcc.subprocess.run
+  def spy(cmd, **kw):
+    seen.append((kw.get('cwd'), cmd[4]))
+    return real(cmd, **kw)
+  monkeypatch.setattr(mcc.subprocess, 'run', spy)
+  mcc.classify_image_chunks(str(chunks), str(checkpoint), work_dir=str(tmp / 'work'))
+  assert seen and all(cwd == str(tmp / 'work') and models == 'MultiCaReClassifier/models' for cwd, models in seen)

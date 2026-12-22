@@ -211,7 +211,7 @@ def classify_image_chunks(chunks_dir, checkpoint_path, work_dir = 'classify_work
   if plan:
     snapshot_download(repo_id = 'mauro-nievoff/MultiCaReClassifier', local_dir = work_dir)
     _patch_classifier_pipeline(os.path.join(work_dir, 'pipeline.py'))
-    models_root = os.path.join(work_dir, 'MultiCaReClassifier', 'models')
+    models_root = 'MultiCaReClassifier/models'  # as in classify_medical_images: the classifier runs from the folder it was downloaded to
     gpu = _gpu_available()
     print('The classifier runs on ' + ('GPU.' if gpu else 'CPU (slow: a GPU runtime is much faster).'))
     batch_size = batch_size or (4000 if gpu else 1000)
@@ -225,9 +225,29 @@ def classify_image_chunks(chunks_dir, checkpoint_path, work_dir = 'classify_work
       os.replace(p, os.path.join(batch_folder, os.path.basename(p)))
     output_json = os.path.join(work_dir, 'batch_predictions.json')
     result = subprocess.run([sys.executable, '-m', 'multiversity._classify_batch', batch_folder, models_root, output_json, work_dir],
-                            capture_output = True, text = True)
+                            capture_output = True, text = True, cwd = work_dir)
     if result.returncode != 0:
       moved = [os.path.join(batch_folder, os.path.basename(p)) for p in paths]
+      if len(moved) > 1 and not checked_single[0]:
+        # Before looking for a bad image, check that the classifier works at all: try two images on their own.
+        checked_single[0] = True
+        probe_ok = False
+        for probe in moved[:2]:
+          single = os.path.join(work_dir, 'probe')
+          shutil.rmtree(single, ignore_errors = True)
+          os.makedirs(single)
+          os.replace(probe, os.path.join(single, os.path.basename(probe)))
+          r = subprocess.run([sys.executable, '-m', 'multiversity._classify_batch', single, models_root, output_json + '.probe', work_dir],
+                             capture_output = True, text = True, cwd = work_dir)
+          os.replace(os.path.join(single, os.path.basename(probe)), probe)
+          if os.path.exists(output_json + '.probe'):
+            os.remove(output_json + '.probe')
+          if r.returncode == 0:
+            probe_ok = True
+            break
+        if not probe_ok:
+          tail = '\n'.join(r.stderr.strip().splitlines()[-15:])
+          raise RuntimeError(f'The classifier does not work on this runtime (it fails even on single images). Last error:\n{tail}')
       if len(moved) == 1:
         unreadable[0] += 1
         if unreadable[0] > 20:  # not a few bad images: the classifier itself is failing
@@ -267,6 +287,7 @@ def classify_image_chunks(chunks_dir, checkpoint_path, work_dir = 'classify_work
 
   unreadable = [0]
   session_failed = []
+  checked_single = [False]
   executor = ThreadPoolExecutor(max_workers = 1)
   def fetch(chunk):
     local = os.path.join(work_dir, f'.{chunk}')
