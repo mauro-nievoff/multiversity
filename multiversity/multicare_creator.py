@@ -156,6 +156,161 @@ def _match_pmc_cloud_key(file_name, keys):
 
   ########### MulticareCreator Class ###########
 
+_CLASSIFIER_COLUMNS = ['ml_labels_for_supervised_classification', 'image_type', 'image_subtype', 'radiology_region',
+                       'radiology_region_granular', 'radiology_view']
+_IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.tif', '.tiff', '.bmp')
+
+
+def _copy_with_retries(source, target, attempts = 6, wait = 30):
+  for attempt in range(attempts):
+    try:
+      shutil.copyfile(source, target)
+      return
+    except OSError as e:
+      if os.path.exists(target):
+        os.remove(target)
+      if attempt == attempts - 1:
+        raise RuntimeError(_DRIVE_DISCONNECTED.format(path = os.path.dirname(source))) from e
+      print(f'  Google Drive did not answer while copying {os.path.basename(source)} ({e.strerror or e}); trying again in {wait} s.')
+      time.sleep(wait)
+
+
+def classify_image_chunks(chunks_dir, checkpoint_path, work_dir = 'classify_work', batch_size = None, done_marker = None):
+
+  '''Classifies the images inside the finished image splits (the zips that create_image_dataset saves to
+  image_checkpoint_dir) one split at a time, without restoring or preparing the whole dataset: each zip is copied,
+  its images that are not in checkpoint_path yet are classified, and the predictions are appended to checkpoint_path,
+  the file classify_medical_images resumes from. Splits already done are listed next to the checkpoint and skipped
+  without copying, so a new session resumes within minutes. The next split is copied while the current one is
+  classified. Images the classifier cannot read are listed in checkpoint_path + '.failed' and not retried.
+  done_marker: a file written when every split is done (e.g. so the rest of the update can run without a GPU).'''
+
+  os.makedirs(work_dir, exist_ok = True)
+  work_dir = os.path.abspath(work_dir)
+  done_chunks_path = checkpoint_path + '.chunks'
+  failed_path = checkpoint_path + '.failed'
+  done = set()
+  if os.path.exists(checkpoint_path):
+    previous = _read_jsonl_df(checkpoint_path)
+    if len(previous):
+      done = set(previous['file'])
+  failed = set(open(failed_path).read().split()) if os.path.exists(failed_path) else set()
+  done_chunks = set(open(done_chunks_path).read().split()) if os.path.exists(done_chunks_path) else set()
+  chunks = None
+  for attempt in range(6):
+    try:
+      chunks = sorted(f for f in os.listdir(chunks_dir) if f.endswith('.zip'))
+      break
+    except OSError:
+      time.sleep(30)
+  if chunks is None:
+    raise RuntimeError(_DRIVE_DISCONNECTED.format(path = chunks_dir))
+  plan = [c for c in chunks if c not in done_chunks]
+  print(f'{len(chunks) - len(plan)} of {len(chunks)} image splits already classified; {len(done):,} images in the checkpoint.')
+
+  if plan:
+    snapshot_download(repo_id = 'mauro-nievoff/MultiCaReClassifier', local_dir = work_dir)
+    _patch_classifier_pipeline(os.path.join(work_dir, 'pipeline.py'))
+    models_root = os.path.join(work_dir, 'MultiCaReClassifier', 'models')
+    gpu = _gpu_available()
+    print('The classifier runs on ' + ('GPU.' if gpu else 'CPU (slow: a GPU runtime is much faster).'))
+    batch_size = batch_size or (4000 if gpu else 1000)
+
+  def classify(paths):
+    '''Runs the classifier on paths (in one folder); halves the batch to set aside images it cannot read.'''
+    batch_folder = os.path.join(work_dir, 'batch')
+    shutil.rmtree(batch_folder, ignore_errors = True)
+    os.makedirs(batch_folder)
+    for p in paths:
+      os.replace(p, os.path.join(batch_folder, os.path.basename(p)))
+    output_json = os.path.join(work_dir, 'batch_predictions.json')
+    result = subprocess.run([sys.executable, '-m', 'multiversity._classify_batch', batch_folder, models_root, output_json, work_dir],
+                            capture_output = True, text = True)
+    if result.returncode != 0:
+      moved = [os.path.join(batch_folder, os.path.basename(p)) for p in paths]
+      if len(moved) == 1:
+        unreadable[0] += 1
+        if unreadable[0] > 20:  # not a few bad images: the classifier itself is failing
+          keep = [f for f in open(failed_path).read().split() if f not in session_failed] if os.path.exists(failed_path) else []
+          with open(failed_path, 'w') as fh:  # those images were not the problem: they are tried again next time
+            fh.write(''.join(f + '\n' for f in keep))
+          tail = '\n'.join(result.stderr.strip().splitlines()[-15:])
+          raise RuntimeError(f'The classifier keeps failing, so this is not about single images. Last error:\n{tail}')
+        with open(failed_path, 'a') as fh:
+          fh.write(os.path.basename(moved[0]) + '\n')
+        failed.add(os.path.basename(moved[0]))
+        session_failed.append(os.path.basename(moved[0]))
+        print(f'  {os.path.basename(moved[0])} could not be classified; it is skipped.')
+        return 0
+      if len(moved) == len(paths) and len(paths) == batch_size:
+        print(f'  The classifier failed on this batch ({result.stderr.strip().splitlines()[-1] if result.stderr.strip() else result.returncode}); '
+              'splitting it to find the image that causes it.')
+      staging = os.path.join(work_dir, 'retry')
+      os.makedirs(staging, exist_ok = True)
+      retry = []
+      for p in moved:
+        target = os.path.join(staging, os.path.basename(p))
+        os.replace(p, target)
+        retry.append(target)
+      half = len(retry) // 2
+      return classify(retry[:half]) + classify(retry[half:])
+    with open(output_json) as fh:
+      records = json.load(fh)
+    os.remove(output_json)
+    shutil.rmtree(batch_folder, ignore_errors = True)
+    if records:
+      with open(checkpoint_path, 'a') as fh:
+        for r in records:
+          fh.write(json.dumps({k: r.get(k) for k in ['file'] + _CLASSIFIER_COLUMNS if k in r}) + '\n')
+      done.update(r['file'] for r in records)
+    return len(records)
+
+  unreadable = [0]
+  session_failed = []
+  executor = ThreadPoolExecutor(max_workers = 1)
+  def fetch(chunk):
+    local = os.path.join(work_dir, f'.{chunk}')
+    _copy_with_retries(os.path.join(chunks_dir, chunk), local)
+    return local
+
+  classified = 0
+  started = time.time()
+  try:
+    next_copy = executor.submit(fetch, plan[0]) if plan else None
+    for i, chunk in enumerate(plan):
+      local = next_copy.result()
+      next_copy = executor.submit(fetch, plan[i + 1]) if i + 1 < len(plan) else None
+      images_dir = os.path.join(work_dir, 'images')
+      shutil.rmtree(images_dir, ignore_errors = True)
+      os.makedirs(images_dir)
+      paths = []
+      with zipfile.ZipFile(local) as zf:
+        for name in zf.namelist():
+          file_name = os.path.basename(name)
+          if ('/processed_images/' in name and file_name.lower().endswith(_IMAGE_EXTENSIONS)
+              and file_name not in done and file_name not in failed):
+            path = os.path.join(images_dir, file_name)
+            with zf.open(name) as src, open(path, 'wb') as dst:
+              shutil.copyfileobj(src, dst)
+            paths.append(path)
+      os.remove(local)
+      for start in range(0, len(paths), batch_size):
+        classified += classify(paths[start:start + batch_size])
+      shutil.rmtree(images_dir, ignore_errors = True)
+      with open(done_chunks_path, 'a') as fh:
+        fh.write(chunk + '\n')
+      rate = classified / max(1, time.time() - started) * 60
+      print(f'{chunk}: {len(paths):,} images classified ({i + 1} of {len(plan)} splits this session; '
+            f'{len(done):,} in total; {rate:,.0f} images per minute).', flush = True)
+  finally:
+    executor.shutdown(wait = False, cancel_futures = True)
+  if done_marker:
+    with open(done_marker, 'w') as fh:
+      json.dump({'splits': len(chunks), 'classified_images': len(done), 'failed_images': len(failed)}, fh)
+  print(f'Every image split is classified: {len(done):,} images ({len(failed)} could not be read).')
+  return len(done)
+
+
 class MulticareCreator():
 
   def __init__(self, email, annotated_ngram_path = '', input_owl_path = '', api_key = '', outcome_directory = 'MultiCaRe', license_types = ['CC BY', 'CC BY-NC-SA', 'CC BY-NC', 'CC0'], delete_previous_data = False, multiplex_format = False,
