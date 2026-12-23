@@ -75,9 +75,11 @@ def md5sum(path, chunk=1 << 20):
   return h.hexdigest()
 
 
-def download_file(record_id, file_info, folder, retries=3, bar=None):
+def download_file(record_id, file_info, folder, retries=3, bar=None, reconnects=20):
   """Download one file to folder, skipping it if an identical copy is already there.
-  bar: an existing tqdm bar to advance (one bar for several files); without it the file gets its own bar."""
+  bar: an existing tqdm bar to advance (one bar for several files); without it the file gets its own bar.
+  A broken connection does not start the file again: the download continues from the byte where it stopped
+  (up to `reconnects` times); `retries` is how many times a finished file may fail its MD5 check."""
   target = os.path.join(folder, file_info["key"])
   if os.path.exists(target) and file_info["md5"] and md5sum(target) == file_info["md5"]:
     if bar is not None:
@@ -85,16 +87,37 @@ def download_file(record_id, file_info, folder, retries=3, bar=None):
     return target
   url = f"{ZENODO_API}/{record_id}/files/{quote(file_info['key'])}/content"
   partial = target + ".part"
+  total = file_info["size"] or None
   for attempt in range(retries):
-    response = _get(url, stream=True, timeout=120)
+    if os.path.exists(partial):
+      os.remove(partial)
     own_bar = bar is None
-    progress = tqdm(total=file_info["size"], unit="B", unit_scale=True, desc=file_info["key"], leave=False) if own_bar else bar
-    written = 0
-    with open(partial, "wb") as fh:
-      for block in response.iter_content(chunk_size=1 << 20):
-        fh.write(block)
-        written += len(block)
-        progress.update(len(block))
+    progress = tqdm(total=total, unit="B", unit_scale=True, desc=file_info["key"], leave=False) if own_bar else bar
+    written, broken = 0, 0
+    while True:
+      try:
+        if written:
+          response = requests.get(url, stream=True, timeout=120, headers={**HEADERS, "Range": f"bytes={written}-"})
+          if response.status_code != 206:  # the server ignored Range: start this file again
+            getattr(response, "close", lambda: None)()
+            progress.update(-written)
+            written = 0
+            response = _get(url, stream=True, timeout=120)
+        else:
+          response = _get(url, stream=True, timeout=120)
+        with open(partial, "ab" if written else "wb") as fh:
+          for block in response.iter_content(chunk_size=1 << 20):
+            fh.write(block)
+            written += len(block)
+            progress.update(len(block))
+        if total is None or written >= total:
+          break
+        raise requests.exceptions.ChunkedEncodingError(f"connection closed at byte {written:,} of {total:,}")
+      except (requests.RequestException, ZenodoDownloadError) as e:
+        broken += 1
+        if broken > reconnects:
+          raise ZenodoDownloadError(f"{file_info['key']}: the download kept breaking ({e}).") from e
+        time.sleep(min(60, 5 * broken))
     if own_bar:
       progress.close()
     elif not (not file_info["md5"] or md5sum(partial) == file_info["md5"]):
@@ -102,7 +125,7 @@ def download_file(record_id, file_info, folder, retries=3, bar=None):
     if not file_info["md5"] or md5sum(partial) == file_info["md5"]:
       os.replace(partial, target)
       return target
-    os.remove(partial)
+  os.remove(partial)
   raise ZenodoDownloadError(f"{file_info['key']} failed its MD5 check {retries} times.")
 
 
