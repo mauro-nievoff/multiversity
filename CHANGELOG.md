@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.2
+
+### Fixed
+- `zenodo.download_file`: a broken connection (`ChunkedEncodingError: Response ended prematurely`) no longer stops the download; it continues from the byte where it stopped (HTTP Range, up to 20 reconnects).
+- Backfill notebook: preparing the previous version's images retries Google Drive copies, copies again when a cut copy fails its MD5 check, falls back to Zenodo only when the Drive copy really differs, and reports a failure clearly instead of the background thread dying silently.
+
 ## 2.4.1
 
 ### Fixed

@@ -240,3 +240,33 @@ def test_resumed_draft_skips_files_already_uploaded(tmp_path):
   uploads = [u for m, u in calls if m == 'put' and u.endswith('/content')]
   assert uploads == ['/999/draft/files/captions_and_labels.csv/content']    # PMC1.zip was already there
   assert not any(u.endswith('/versions') for _, u in calls)                 # the same draft, not a new one
+
+
+def test_broken_download_continues_from_where_it_stopped(tmp_path, monkeypatch):
+  import io
+  data = bytes(range(256)) * 4000
+  info = {'key': 'PMC8.zip', 'size': len(data), 'md5': hashlib.md5(data).hexdigest()}
+  calls = []
+  class R:
+    def __init__(self, start, cut):
+      self.status_code = 206 if start else 200
+      self.body, self.cut = data[start:], cut
+    def iter_content(self, chunk_size=1):
+      sent = 0
+      while sent < len(self.body):
+        if self.cut is not None and sent >= self.cut:
+          raise zen.requests.exceptions.ChunkedEncodingError('Response ended prematurely')
+        block = self.body[sent:sent + 50000]
+        sent += len(block)
+        yield block
+    def close(self):
+      pass
+  def get(url, stream=False, timeout=None, headers=None):
+    start = int(headers['Range'].split('=')[1].rstrip('-')) if headers and 'Range' in headers else 0
+    calls.append(start)
+    return R(start, 300000 if len(calls) < 3 else None)       # the first two connections break
+  monkeypatch.setattr(zen.requests, 'get', get)
+  monkeypatch.setattr(zen.time, 'sleep', lambda s: None)
+  path = zen.download_file('5', info, str(tmp_path))
+  assert open(path, 'rb').read() == data
+  assert calls[0] == 0 and calls[1] > 0 and calls[2] > calls[1]   # each reconnect asks only for the rest
