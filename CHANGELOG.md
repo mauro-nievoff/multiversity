@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.3
+
+### Fixed
+- Update: a previous-version image whose name has a control character (a line break in a figure label) was not found after unzipping, because `unzip` writes such characters differently; it is now found by the rest of its name.
+- Converting the new images to webp runs in several threads (`image_conversion_workers`, default 2 × CPUs), writes each webp to a temporary name first, and treats an image as converted only once its original is removed, so a stopped conversion can be run again safely.
+
 ## 2.4.2
 
 ### Fixed

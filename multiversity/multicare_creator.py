@@ -8,6 +8,7 @@ from tqdm import tqdm
 import warnings
 import shutil
 import zipfile
+import glob
 import importlib.resources as pkg_resources
 import random
 import pandas as pd
@@ -1208,6 +1209,12 @@ class MulticareCreator():
       if os.path.exists(target):
         continue
       source = self._image_path(self.previous_version_directory, file_name)
+      if not os.path.exists(source) and re.search(r'[\x00-\x1f]', file_name):
+        # unzip writes control characters in names (e.g. a line break) differently: find the file by the rest of its name
+        pattern = re.sub(r'[\x00-\x1f]+', '*', glob.escape(os.path.basename(source)))
+        matches = glob.glob(os.path.join(os.path.dirname(source), pattern))
+        if len(matches) == 1:
+          source = matches[0]
       if os.path.exists(source):
         try:
           os.link(source, target)  # same bytes, no extra disk space (the previous version is about 10 GB)
@@ -1219,34 +1226,37 @@ class MulticareCreator():
 
   def _convert_new_images(self, new_caption_df):
 
-    '''Method used to convert the new images to webp, update their file names and sizes, and leave out the ones that cannot be read.'''
+    '''Method used to convert the new images to webp, update their file names and sizes, and leave out the ones that cannot be read.
+    Runs in several threads (image encoding releases the GIL). Safe to stop and run again: an image counts as converted only
+    once its original is removed, and the webp is written to a temporary name first.'''
 
     new_caption_df = new_caption_df.copy()
-    keep, new_names, new_sizes, unreadable = [], [], [], []
-    for file_name in tqdm(new_caption_df['file']):
+
+    def convert(file_name):
       webp_name = os.path.splitext(file_name)[0] + '.webp'
       source = self._image_path(self.main_folder, file_name)
       target = self._image_path(self.main_folder, webp_name)
       try:
-        if not os.path.exists(target):
+        if source != target and os.path.exists(source):  # not confirmed yet: (re)convert
           with Image.open(source) as img:
-            img.save(target, 'webp')
-        if source != target and os.path.exists(source):
+            img.save(target + '.tmp', 'webp')
+          os.replace(target + '.tmp', target)
           os.remove(source)
-        keep.append(True)
-        new_names.append(webp_name)
-        new_sizes.append(os.path.getsize(target))
-      except (UnidentifiedImageError, FileNotFoundError, OSError):
-        unreadable.append(file_name)
-        for leftover in (source, target):  # so the file does not end up in the release zips
+        return webp_name, os.path.getsize(target), True
+      except (UnidentifiedImageError, FileNotFoundError, OSError, ValueError):
+        for leftover in (source, target, target + '.tmp'):  # so the file does not end up in the release zips
           if os.path.exists(leftover):
             os.remove(leftover)
-        keep.append(False)
-        new_names.append(webp_name)
-        new_sizes.append(None)
-    new_caption_df['file'] = new_names
-    new_caption_df['file_size'] = new_sizes
-    return new_caption_df[keep].reset_index(drop = True), unreadable
+        return webp_name, None, False
+
+    files = list(new_caption_df['file'])
+    workers = int(getattr(self, 'image_conversion_workers', 0) or 2 * (os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers = workers) as pool:
+      results = list(tqdm(pool.map(convert, files), total = len(files)))
+    new_caption_df['file'] = [r[0] for r in results]
+    new_caption_df['file_size'] = [r[1] for r in results]
+    unreadable = [f for f, r in zip(files, results) if not r[2]]
+    return new_caption_df[[r[2] for r in results]].reset_index(drop = True), unreadable
 
   @staticmethod
   def _list_to_string(value):
