@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.4
+
+### Changed
+- `CaptionLabeler`: labeling the captions now shows a progress bar ("Labeling captions"), so a long update no longer looks stuck during this step.
+
 ## 2.4.3
 
 ### Fixed

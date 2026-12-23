@@ -1,5 +1,6 @@
 import re
 import pandas as pd
+from tqdm.auto import tqdm
 
 class CaptionNGrammer():
   def __init__(self, caption_csv_path, caption_column = 'caption', output_path = '', text_segmentation_characters = ['!', '(', ')', ',', '.', ':', ';', '?', '[', ']','{', '}'], token_segmentation_characters = [' ', '\n'],
@@ -154,7 +155,9 @@ class CaptionLabeler():
     self.boundary_chars = [item for sublist in [[k[0], k[-1]] for k in self.annotation_dict.keys()] for item in sublist]
     self.token_segmentation_characters = self._filter_characters(string_list = self.boundary_chars, char_list = list(set(self.all_chars) - set(self.text_segmentation_characters)))
 
-    self.caption_df['label_list'] = self.caption_df[self.caption_column].apply(lambda x: self._extract_labels(x))
+    # Labeling can take a long time on a full dataset (every caption is checked against every annotated ngram), so it shows a progress bar.
+    tqdm.pandas(desc = 'Labeling captions', unit = 'caption')
+    self.caption_df['label_list'] = self.caption_df[self.caption_column].progress_apply(lambda x: self._extract_labels(x))
 
     self.labels = self.caption_df.label_list.explode().unique()
 
