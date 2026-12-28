@@ -53,3 +53,17 @@ def test_conversion_is_parallel_safe_and_resumable(tmp_path):
   assert not any(os.path.exists(mc._image_path(mc.main_folder, n)) for n in names)
   out2, unreadable2 = mc._convert_new_images(out.assign(file=[n.replace('.webp', '.jpg') for n in out['file']]))
   assert len(out2) == 6 and unreadable2 == []                       # running again keeps what was converted
+
+
+def test_download_sizes_come_from_the_record(monkeypatch):
+  import multiversity.multicare_dataset as md
+  files = [{'key': 'cases.parquet', 'size': 1_200_000_000}, {'key': 'metadata.parquet', 'size': 450_000_000},
+           {'key': 'PMC1.zip', 'size': 14_200_000_000}, {'key': 'PMC2.zip', 'size': 10_000_000_000}]
+  monkeypatch.setattr(md, 'record_files', lambda record_id: files)
+  mdc = md.MedicalDatasetCreator.__new__(md.MedicalDatasetCreator)
+  mdc.version_id = '25584158'
+  data, images = mdc._record_sizes()
+  assert md._size_text(data) == 'about 1.6 GB' and md._size_text(images) == 'about 24 GB'
+  monkeypatch.setattr(md, 'record_files', lambda record_id: (_ for _ in ()).throw(OSError('offline')))
+  mdc._sizes = None
+  assert md._size_text(mdc._record_sizes()[0]) == 'size unknown'

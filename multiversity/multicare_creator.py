@@ -1217,7 +1217,7 @@ class MulticareCreator():
           source = matches[0]
       if os.path.exists(source):
         try:
-          os.link(source, target)  # same bytes, no extra disk space (the previous version is about 10 GB)
+          os.link(source, target)  # same bytes, no extra disk space (the previous version's images take several GB)
         except OSError:
           shutil.copy2(source, target)  # different disk, or links not supported
       else:
