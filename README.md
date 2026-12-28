@@ -98,7 +98,7 @@ Use `'operator': 'any'` to match any keyword, or `'operator': 'all'` (default) t
 
 ## 🔄 Updating the Dataset (maintainers)
 
-New versions are built with [`notebooks/update_multicare_dataset.ipynb`](notebooks/update_multicare_dataset.ipynb) in Colab. It downloads the new case reports, merges them with the previous version, checks the result against it (`python -m multiversity.release_check validate`), packages the files and creates an unpublished Zenodo draft. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+New versions are built with [`notebooks/update_multicare_dataset.ipynb`](notebooks/update_multicare_dataset.ipynb) in Colab (it is set up to build v3.3 from v3.2). It downloads the new case reports, merges them with the previous version, checks the result against it (`python -m multiversity.release_check validate`), packages the files and creates an unpublished Zenodo draft. Large backfills, such as v3.2 (225,363 case reports from 2005–2025 that earlier versions missed), use [`notebooks/backfill_multicare_dataset.ipynb`](notebooks/backfill_multicare_dataset.ipynb): full texts from NCBI's bulk BioC files, images in 100 resumable parts, classification straight from those parts on a GPU, and the merge and release on a CPU runtime. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 ## 📚 Related Resources
 
