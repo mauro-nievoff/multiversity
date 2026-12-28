@@ -10,10 +10,16 @@ from IPython.display import Image, Markdown, display
 from PIL import Image as PILImage
 import io
 
-from multiversity.zenodo import download_record, latest_record_id, record_version
+from multiversity.zenodo import download_record, latest_record_id, record_version, record_files
 from multiversity.remote_images import RemoteImages
 
 DEFAULT_MAX_IMAGES = 200  # images per subset unless create_dataset is given max_images (None = all)
+
+def _size_text(gb):
+  if gb is None:
+    return 'size unknown'
+  return f'about {gb:.1f} GB' if gb < 10 else f'about {gb:.0f} GB'
+
 
 class MedicalDatasetCreator():
 
@@ -24,7 +30,7 @@ class MedicalDatasetCreator():
     - directory (str): Name of the directory that will contain the MultiCaRe Dataset and all the datasets that are created based on it.
     - master_dataset_path (str): Name of the directory that contains the main MultiCaRe Dataset. By default, f'{directory}/whole_multicare_dataset' is considered.
     - version_id (str): ID of the version of the dataset (number found in the URL of the version: https://zenodo.org/records/{version_id}). As a default, the latest version is downloaded, using the conceptrecid (10079369). For version 1, please use use the multicare_v1 module from multiversity instead.
-    - images (str): 'on_demand' (default) downloads only the data files (about 0.5 GB) and fetches the images each subset needs from Zenodo when the subset is created. 'all' downloads every image zip at the start (about 10 GB). download_all_images() fetches them later.
+    - images (str): 'on_demand' (default) downloads only the data files (about 1.7 GB for v3.2) and fetches the images each subset needs from Zenodo when the subset is created. 'all' downloads every image zip at the start (about 25 GB for v3.2). download_all_images() fetches them later.
     '''
 
     ### Creation of the directory
@@ -55,10 +61,11 @@ class MedicalDatasetCreator():
         self.version_id = latest_record_id('10079369')
       self.version_label = record_version(self.version_id)
       name = f"MultiCaRe v{self.version_label}" if self.version_label else 'the MultiCaRe Dataset'
+      data_gb, image_gb = self._record_sizes()
       if images == 'all':
-        print(f"📥 Downloading {name} from Zenodo, with all the images (about 10 GB; this can take 30 minutes or more)...")
+        print(f"📥 Downloading {name} from Zenodo, with all the images ({_size_text(data_gb + image_gb)}; this can take a while)...")
       else:
-        print(f"📥 Downloading {name} from Zenodo: data files only (about 0.5 GB, usually less than 5 minutes)...")
+        print(f"📥 Downloading {name} from Zenodo: data files only ({_size_text(data_gb)}; images are fetched later)...")
       self._download_dataset()
     else:
       record_file = os.path.join(self.whole_dataset_path, 'zenodo_record.json')
@@ -105,6 +112,18 @@ class MedicalDatasetCreator():
     with open(os.path.join(self.whole_dataset_path, 'zenodo_record.json'), 'w') as fh:
       json.dump({'record_id': str(self.version_id), 'version': getattr(self, 'version_label', None), 'images': getattr(self, 'images', 'all')}, fh)
 
+  def _record_sizes(self):
+    """(data files, image zips) of this version on Zenodo, in GB; (None, None) if Zenodo cannot be reached."""
+    if getattr(self, '_sizes', None) is None:
+      try:
+        files = record_files(self.version_id)
+        zips = sum(f['size'] or 0 for f in files if f['key'].lower().endswith('.zip'))
+        data = sum(f['size'] or 0 for f in files if not f['key'].lower().endswith('.zip'))
+        self._sizes = (data / 1e9, zips / 1e9)
+      except Exception:
+        self._sizes = (None, None)
+    return self._sizes
+
   def _print_welcome(self, first_download):
     articles = len(self.full_metadata['article_id'])
     cases = sum(len(c) for c in self.full_cases['cases'])
@@ -114,7 +133,7 @@ class MedicalDatasetCreator():
     lines = [f"✅ MultiCaRe{version} is ready: {articles:,} case reports · {cases:,} clinical cases · {images:,} images.", '']
     if self.images == 'on_demand' and not local_images:
       lines += ["🖼️  Images are fetched from Zenodo when you create a subset (only the ones it needs).",
-                "    To download every image now (about 10 GB): mdc.download_all_images()", '']
+                f"    To download every image now ({_size_text(self._record_sizes()[1])}): mdc.download_all_images()", '']
     lines += ["🔎 Next: mdc.create_dataset(dataset_name=..., filter_list=[...], dataset_type='multimodal')",
               "📖 Docs and examples: https://github.com/mauro-nievoff/MultiCaRe_Dataset"]
     if first_download:
@@ -146,7 +165,7 @@ class MedicalDatasetCreator():
       self._remote_images().fetch(missing)
 
   def download_all_images(self):
-    '''Download every image of the dataset (about 10 GB), so that no image needs to be fetched later.'''
+    '''Download every image of the dataset (the image zips: about 25 GB for v3.2), so that no image needs to be fetched later.'''
     self._remote_images().fetch(list(self.full_image_metadata_df['file']))
 
   ### create_dataset method

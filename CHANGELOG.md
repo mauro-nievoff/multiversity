@@ -3,6 +3,11 @@
 ## 2.4.4
 
 ### Changed
+- The download messages give the real sizes of the version being downloaded (data files and image zips, read from Zenodo) instead of fixed numbers from older versions ("about 0.5 GB", "about 10 GB"). README sizes updated for v3.2 (data files ~1.7 GB, images ~25 GB).
+
+## 2.4.4
+
+### Changed
 - `CaptionLabeler`: labeling the captions now shows a progress bar ("Labeling captions"), so a long update no longer looks stuck during this step.
 
 ## 2.4.3

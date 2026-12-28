@@ -35,8 +35,8 @@ The [MultiCaRe Dataset](https://github.com/mauro-nievoff/MultiCaRe_Dataset) is a
 ```python
 from multiversity.multicare_dataset import MedicalDatasetCreator
 
-# First run: downloads the data files from Zenodo (about 0.5 GB). Images are fetched later,
-# only those each subset needs. Use images='all' to download every image now (about 10 GB).
+# First run: downloads the data files from Zenodo (about 1.7 GB). Images are fetched later,
+# only those each subset needs. Use images='all' to download every image now (about 25 GB).
 mdc = MedicalDatasetCreator(directory='medical_datasets')
 ```
 
