@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.3
+
+### Fixed
+- Downloading the figures no longer gets stuck on articles that have a figure without a name (just `.jpg`), a problem since 2.4.5.
+
 ## 2.6.2
 
 ### Changed

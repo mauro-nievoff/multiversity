@@ -30,6 +30,13 @@ def test_subcaption_id(name, expected):
   assert subcaptions({name: 'A chest scan.'})['subcaption_id'].tolist() == [expected]
 
 
+def test_figures_without_a_name_are_not_found():
+  keys = ['PMC1.1/fig1.jpg', 'PMC1.1/.jpg', 'PMC1.1/.webp.jpg']
+  assert mc._match_pmc_cloud_key('.jpg', keys) is None           # this never finished in 2.4.5-2.6.2
+  assert mc._match_pmc_cloud_key('..jpg', keys) is None
+  assert mc._match_pmc_cloud_key('fig1.webp.jpg', keys) == keys[0]
+
+
 def test_match_with_dots():
   keys = ['PMC1.1/10.1177_03-fig1.jpg', 'PMC1.1/10.1177_03-fig2.gif', 'PMC1.1/gr1.png', 'PMC1.1/gr3.webp']
   assert mc._match_pmc_cloud_key('10.1177_03-fig1.jpg', keys) == keys[0]
