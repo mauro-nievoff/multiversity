@@ -102,7 +102,7 @@ def test_articles_with_several_cases_do_not_change():
   ('A four-year-old, 39 kg, male Labrador retriever was referred. The dog had a neck swelling.', 'no patient'),
   # One patient at the start, but one of several, or from another publication
   ('Two patients had seizures after surgery. One of them was a 7-month-old boy with a cyst and the other was a girl. Both patients were well, like other patients, and these patients had no more seizures. Patients and cases vary.', 'several patients'),
-  ('Felli et al. described the case of an 86-year-old woman who underwent surgery. Patients in other studies and patients with colitis had few problems; patients recovered. Most patients were women.', 'several patients'),
+  ('Felli et al. described the case of an 86-year-old woman who underwent surgery. Patients in other studies and patients with colitis had few problems; patients recovered. Most patients were women, and few patients were children.', 'several patients'),
 ])
 def test_whom_about(text, expected):
   assert whom_about(text) == expected
