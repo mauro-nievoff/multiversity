@@ -19,17 +19,34 @@ _ONE_AGE = re.compile(rf'\b(?:a|an|the|our|this)\s+(?:[\w-]+\s+){{0,4}}?\d{{1,3}
 _OPENING = re.compile(rf'\b(?:an?|the|our|this)\s+(?:[\w-]+\s+){{0,4}}?\d{{1,3}}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,-]+[\w-]+){{0,4}}?\s+{_PERSON}\b'
                       r'[^.]{0,120}?\b(?:present|admitted|referred|visited|complain|diagnosed|was|had|with|who|underwent)', re.I)
 
+_NUMBER = (r'(?:\d{1,3}|(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-](?:one|two|three|four|five|six|seven|eight|nine))?'
+           r'|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen))')
+# Other ways to introduce one patient, at the start of a sentence: "Twenty-one-year-old female patient...", "65-year-old woman...", "Patient JD, 16 years old..."
+_ONE_BY_NAME = re.compile(rf'(?:^|[.\n]\s*)(?:an?\s+)?{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,-]+[\w-]+){{0,4}}?\s+{_PERSON}\b'
+                          rf'|(?:^|[.\n]\s*)(?:patient|proband)\s+(?:[\w.]+\s*){{0,3}},?\s*{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b', re.I)
+# People who are not called patients: "9 male workers", "two individuals"
+_SEVERAL_PEOPLE = re.compile(rf'\b{_NUMBER}\s+(?:[\w-]+\s+){{0,2}}?(?:workers|individuals|people|persons|employees|siblings|brothers|sisters|relatives|family members|probands)\b', re.I)
+_ANIMAL = re.compile(r'\b(?:dogs?|cats?|canine|feline|equine|bovine|horses?|cows?|calf|puppy|kitten|rabbits?|rats?|mice|mouse|monkeys?|veterinary)\b', re.I)
+# Before the introduction: the patient is one of several, or comes from another publication
+_NOT_THE_ONLY_ONE = re.compile(rf'\b(?:both|{_NUMBER})\s+(?:[\w-]+\s+){{0,2}}?(?:patients|cases|children|infants|women|men)\b|\bone of (?:them|these|the)\b|\bet al\b', re.I)
+
 
 def whom_about(text, trust_opening = True):
   """Whom a case text is about: 'one patient', 'several patients' or 'no patient'.
   It compares the words for one patient with the words for several. trust_opening: a text that starts by introducing one
   patient ("A 66-year-old woman presented...") counts as one patient, even if it mentions other patients later."""
-  if trust_opening and _OPENING.search(text[:400]):
-    return 'one patient'
+  if trust_opening:
+    opening = _OPENING.search(text[:400])
+    if opening and not _NOT_THE_ONLY_ONE.search(text[:opening.end()]):
+      return 'one patient'
   one = len(_SINGULAR.findall(text)) + 3 * len(_ONE_AGE.findall(text))
   many = len(_PLURAL.findall(text))
-  if not one and not many:
-    return 'no patient'
+  if not one and not many:  # neither is called a patient: other ways to say it, except for animals
+    if _ANIMAL.search(text[:1000]):
+      return 'no patient'
+    if _SEVERAL_PEOPLE.search(text):
+      return 'several patients'
+    return 'one patient' if _ONE_BY_NAME.search(text) else 'no patient'
   return 'several patients' if many > one else 'one patient'
 
 

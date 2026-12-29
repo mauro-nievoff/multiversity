@@ -93,6 +93,16 @@ def test_articles_with_several_cases_do_not_change():
   ('Twenty patients were included. Most patients were women. The mean age of the patients was 40.', 'several patients'),
   ('Two-year-old tea plants were grown in the laboratory for two weeks.', 'no patient'),
   ('A 66-year-old woman presented with lesions. Patients with this disease, unlike other patients, are often men. Cases in women and children are rare; patients and cases vary.', 'one patient'),
+  # Without the usual words: found in Mauro's review of v3.2
+  ('Twenty-one-year-old female patient presented with swelling. No discoloration was noted.', 'one patient'),
+  ('65-year-old woman with a tumor undergoing yearly imaging. CT showed a mass.', 'one patient'),
+  ('Patient JD, 16 years old, without antecedents, consults for a deformation of the nose.', 'one patient'),
+  ('About 80 workers worked there. Among them, 9 male workers complained of itching.', 'several patients'),
+  ('We evaluated two individuals from the same family with sequencing.', 'several patients'),
+  ('A four-year-old, 39 kg, male Labrador retriever was referred. The dog had a neck swelling.', 'no patient'),
+  # One patient at the start, but one of several, or from another publication
+  ('Two patients had seizures after surgery. One of them was a 7-month-old boy with a cyst and the other was a girl. Both patients were well, like other patients, and these patients had no more seizures. Patients and cases vary.', 'several patients'),
+  ('Felli et al. described the case of an 86-year-old woman who underwent surgery. Patients in other studies and patients with colitis had few problems; patients recovered. Most patients were women.', 'several patients'),
 ])
 def test_whom_about(text, expected):
   assert whom_about(text) == expected
