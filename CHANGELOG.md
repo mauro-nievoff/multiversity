@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.1
+
+### Fixed
+- Veterinary articles with several animals: when one case is about an animal, the others are too, even if they do not name the species, unless they mention a person or the MeSH terms include Humans.
+- `ReExtraction`: a plan made with older rules is made again, keeping the articles marked to stay.
+
 ## 2.6.0
 
 ### Added

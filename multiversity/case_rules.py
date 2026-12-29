@@ -188,3 +188,12 @@ def about_animal(case_text, title = '', mesh_terms = None):
   if _HUMAN.search(case_text):
     return False
   return bool(_ANIMAL_TITLE.search(title)) or ('Animals' in terms and 'Humans' not in terms)
+
+
+def animal_cases(texts, title = '', mesh_terms = None):
+  """Which cases of an article are about animals (a list of True/False). When one is, the others are too, even if they do not name the
+  species ("Case 2, a 7-year-old neutered male..."), unless they mention a man, woman or child, or the MeSH terms include Humans."""
+  found = [about_animal(t, title, mesh_terms) for t in texts]
+  if any(found) and not any(t.split(' / ')[0] == 'Humans' for t in mesh_terms or []):
+    found = [f or not _HUMAN.search(t) for f, t in zip(found, texts)]
+  return found
