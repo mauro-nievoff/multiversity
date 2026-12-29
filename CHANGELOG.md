@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.0
+
+### Added
+- `multiversity.reextract.ReExtraction` and the notebook `apply_case_rules_to_dataset.ipynb`: apply the rules of 2.5.0 to the articles of a published version, and add the images it was missing (figures cited in the completed cases, and figures lost because of a dot in their name). Articles only change because of a rule. The removed articles are written to a table, where they can be marked to stay as they are.
+- `release_check validate --changes changes.json`: accepts those changes to published articles, and no others. The summary includes the removed articles and images, and the zips that change.
+
 ## 2.5.0
 
 These rules apply to newly downloaded articles; articles already in the dataset change only if they are extracted again.
