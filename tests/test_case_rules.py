@@ -67,6 +67,14 @@ def test_nothing_is_added_after_a_discussion():
   assert r['cases'][0]['case_text'] == CASE[1][2] and figures_of(r) == ['f1.jpg']
 
 
+def test_headings_decide_when_pmc_marks_the_case_as_introduction():
+  body = [('INTRO', 'title_1', 'Introduction'), ('INTRO', 'paragraph', 'Masses are rare.'), ('INTRO', 'title_1', 'Case study'),
+          ('INTRO', 'paragraph', 'A 45-year-old man presented with pain (Figure 1).'), ('INTRO', 'title_2', 'Recurrence two years later'),
+          ('INTRO', 'paragraph', 'The mass came back (Figure 2).')] + DISCUSSION
+  _, r = process('A rare mass', body)
+  assert r['cases'][0]['case_text'].split('\n') == [body[3][2], body[5][2]] and figures_of(r) == ['f1.jpg', 'f2.jpg']
+
+
 def test_a_section_in_the_middle_of_the_case_keeps_its_place():
   body = CASE + [('RESULTS', 'title_1', 'Pathology'), ('RESULTS', 'paragraph', 'Spindle cells (Figure 2).'),
                  ('CASE', 'title_1', 'Follow-up'), ('CASE', 'paragraph', 'He is well.')]

@@ -81,7 +81,11 @@ def body_paragraphs(soup):
 
 
 def _closes(paragraph):
-  return paragraph['section'] in _CLOSING_TYPES or any(_CLOSING.search(h) for h in paragraph['headings'])
+  # PMC gives a section with an unknown heading the type of the section before it: a "Case study" after the introduction is
+  # marked as INTRO. So the headings decide, and the type is only used when there are none.
+  if any(paragraph['headings']):
+    return any(_CLOSING.search(h) for h in paragraph['headings'])
+  return paragraph['section'] in _CLOSING_TYPES
 
 
 def complete_case(case_text, paragraphs, figure_numbers, cited_in):
