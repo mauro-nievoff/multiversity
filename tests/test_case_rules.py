@@ -109,6 +109,13 @@ def test_articles_with_several_cases_do_not_change():
   ('About 80 workers worked there. Among them, 9 male workers complained of itching.', 'several patients'),
   ('We evaluated two individuals from the same family with sequencing.', 'several patients'),
   ('A four-year-old, 39 kg, male Labrador retriever was referred. The dog had a neck swelling.', 'no patient'),
+  ('Mrs B.K 52 years old, gravida 6, presented with bilateral axillary masses.', 'one patient'),
+  ('A previously well, 64-year-old man was given treatment for dermatitis. MRI was normal.', 'one patient'),
+  ('White male patient, sixty-one years old, retired, with a lesion.', 'one patient'),
+  ('Twenty years old adult having right knee pain while walking.', 'one patient'),
+  ('Two male and female adult siblings presented with keratoderma.', 'several patients'),
+  ('The findings and treatment of each patient are in Table 1. An ulcer was seen.', 'several patients'),
+  ('Muscle fibers of an adult (around 40 years old) male cadaver were dissected.', 'no patient'),
   # One patient at the start, but one of several, or from another publication
   ('Two patients had seizures after surgery. One of them was a 7-month-old boy with a cyst and the other was a girl. Both patients were well, like other patients, and these patients had no more seizures. Patients and cases vary.', 'several patients'),
   ('Felli et al. described the case of an 86-year-old woman who underwent surgery. Patients in other studies and patients with colitis had few problems; patients recovered. Most patients were women, and few patients were children.', 'several patients'),
@@ -171,6 +178,11 @@ def test_systematic_review_with_its_own_case_is_kept_without_the_review(heading)
   ('A 7-year-old girl was bitten by a dog.', 'Infection from a dog bite in a child', ['Humans', 'Animals', 'Dogs'], False),
   ('A 60-year-old man who kept cats and horses presented with fever.', 'Fever', ['Animals'], False),
   ('A 50-year-old male underwent a CAT scan and had a canine tooth removed.', 'A mass', ['Humans'], False),
+  ('A 38-year-old female presented with right foot, ankle, and calf pain.', 'A marathon runner', None, False),
+  ('A 50-year-old female was unable to bear weight and had a rat bite.', '', None, False),
+  ('A 60-year-old female shepherd presented with fever.', '', None, False),
+  ('A 10-year-old male neutered Cavalier King Charles spaniel and poodle mix was referred.', '', None, True),
+  ('A 2.5 year old Simmental bull weighing 767 kg was admitted.', '', None, True),
   ('A 45-year-old female dog owner presented with fever.', 'Fever', None, False),
 ])
 def test_about_animal(text, title, mesh, expected):

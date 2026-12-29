@@ -21,12 +21,13 @@ _OPENING = re.compile(rf'\b(?:an?|the|our|this)\s+(?:[\w-]+\s+){{0,4}}?\d{{1,3}}
 
 _NUMBER = (r'(?:\d{1,3}|(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-](?:one|two|three|four|five|six|seven|eight|nine))?'
            r'|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen))')
-# Other ways to introduce one patient, at the start of a sentence: "Twenty-one-year-old female patient...", "65-year-old woman...", "Patient JD, 16 years old..."
-_ONE_BY_NAME = re.compile(rf'(?:^|[.\n]\s*)(?:an?\s+)?{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,-]+[\w-]+){{0,4}}?\s+{_PERSON}\b'
-                          rf'|(?:^|[.\n]\s*)(?:patient|proband)\s+(?:[\w.]+\s*){{0,3}},?\s*{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b', re.I)
+# Other ways to introduce one patient: "Twenty-one-year-old female patient", "a previously well, 64-year-old man", "White male patient, sixty-one
+# years old", "Mrs B.K 52 years old". Only used when the text has none of the usual ones
+_ONE_BY_NAME = re.compile(rf'\b{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,()-]+[^\s,()-]+){{0,4}}?[\s,()-]+(?:{_PERSON}|adult|baby)\b'
+                          rf'|\b(?:{_PERSON}|baby|mrs?|ms|miss)\b\.?(?:[\s,()-]+[^\s,()-]+){{0,3}}?[\s,()-]+{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b', re.I)
+_CADAVER = re.compile(r'\bcadavers?\b', re.I)
 # People who are not called patients: "9 male workers", "two individuals"
-_SEVERAL_PEOPLE = re.compile(rf'\b{_NUMBER}\s+(?:[\w-]+\s+){{0,2}}?(?:workers|individuals|people|persons|employees|siblings|brothers|sisters|relatives|family members|probands)\b', re.I)
-_ANIMAL = re.compile(r'\b(?:dogs?|cats?|canine|feline|equine|bovine|horses?|cows?|calf|puppy|kitten|rabbits?|rats?|mice|mouse|monkeys?|veterinary)\b', re.I)
+_SEVERAL_PEOPLE = re.compile(rf'\b{_NUMBER}\s+(?:[\w-]+\s+){{0,4}}?(?:workers|individuals|people|persons|employees|siblings|brothers|sisters|relatives|family members|probands)\b|\beach (?:patient|case)\b', re.I)
 # Before the introduction: the patient is one of several, or comes from another publication
 _NOT_THE_ONLY_ONE = re.compile(rf'\b(?:both|{_NUMBER})\s+(?:[\w-]+\s+){{0,2}}?(?:patients|cases|children|infants|women|men)\b|\bone of (?:them|these|the)\b|\bet al\b', re.I)
 
@@ -42,7 +43,7 @@ def whom_about(text, trust_opening = True):
   one = len(_SINGULAR.findall(text)) + 3 * len(_ONE_AGE.findall(text))
   many = len(_PLURAL.findall(text))
   if not one and not many:  # neither is called a patient: other ways to say it, except for animals
-    if _ANIMAL.search(text[:1000]):
+    if about_animal(text) or _CADAVER.search(text):
       return 'no patient'
     if _SEVERAL_PEOPLE.search(text):
       return 'several patients'
@@ -163,13 +164,14 @@ def body_headings(soup):
 
 # ---------- Animals ----------
 
-_SPECIES = (r'(?:dogs?|cats?|kittens?|pupp(?:y|ies)|horses?|mares?|geldings?|stallions?|foals?|pon(?:y|ies)|cows?|heifers?|bulls?|cal(?:f|ves)|cattle|ewes?|sheep|lambs?|goats?|pigs?|piglets?|sows?'
-            r'|rabbits?|ferrets?|monkeys?|macaques?|parrots?|cockatoos?|tortoises?|turtles?|snakes?|llamas?|alpacas?|camels?|donkeys?|rats?|mice|mouse|hamsters?|guinea pigs?|elephants?|lions?|tigers?|bears?|rhinoceros|wol(?:f|ves)|fox(?:es)?'
-            r'|retrievers?|terriers?|shepherds?|spaniels?|poodles?|bulldogs?|dachshunds?|rottweilers?|beagles?|collies?|huskys?|huskies|chihuahuas?|shih[ -]tzus?|schnauzers?|mastiffs?|shorthairs?|longhairs?|crossbreeds?)')
-_HUMAN = re.compile(r'\b(?:man|woman|men|women|boy|girl|gentleman|lady|child|children)\b', re.I)
-_NOT_THE_PATIENT = r'(?!\s+(?:bites?|scratch|owners?|lovers?|handlers?|scans?|breeders?|farm|allerg|hair|dander|saliva|riding|model))'
+_SPECIES = (r'(?:dogs?|cats?|kittens?|pupp(?:y|ies)|horses?|mares?|geldings?|stallions?|foals?|pon(?:y|ies)|cows?|heifers?|bulls?|cattle|ewes?|sheep|lambs?|goats?|pigs?|piglets?|sows?'
+            r'|rabbits?|ferrets?|monkeys?|macaques?|parrots?|cockatoos?|tortoises?|turtles?|snakes?|llamas?|alpacas?|camels?|donkeys?|rats?|mice|mouse|hamsters?|guinea pigs?|elephants?|lions?|tigers?|rhinoceros|wol(?:f|ves)|fox(?:es)?'
+            r'|retrievers?|terriers?|(?:german|australian|belgian) shepherds?|spaniels?|poodles?|bulldogs?|dachshunds?|rottweilers?|beagles?|collies?|huskys?|huskies|chihuahuas?|shih[ -]tzus?|schnauzers?|mastiffs?|shorthairs?|longhairs?|crossbreeds?)')
+_HUMAN = re.compile(r'\b(?:man|woman|men|women|boy|girl|gentleman|lady|child|children|mrs?|husband|wife|caucasian|hispanic|smoker|years? old (?:male|female) patient|year-old (?:male|female) patient)\b', re.I)
+_NOT_THE_PATIENT = r'(?!\s+(?:bites?|scratch|owners?|lovers?|handlers?|scans?|breeders?|keepers?|farm|groomers?|trainers?|riders?|sellers?|hunters?|allerg|hair|dander|saliva|riding|model))'
+# The species has to come before any verb: "a 38-year-old female presented with calf pain" is a person.
 # Words and separators have no characters in common, so there is only one way to split a text and the search is always fast
-_ANIMAL_WITH_AGE = re.compile(rf'\b{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,();-]+(?!(?:man|woman|boy|girl|gentleman|lady|child|patient|farmer|son|daughter)\b)[^\s,();-]+){{0,10}}?'
+_ANIMAL_WITH_AGE = re.compile(rf'\b{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,();-]+(?!(?:man|woman|boy|girl|gentleman|lady|child|patient|farmer|son|daughter|who|whose|with|was|were|is|had|has|and|came|present\w*|admitted|referred|visited|complain\w*|suffer\w*|develop\w*|underwent)\b)[^\s,();-]+){{0,10}}?'
                               rf'[\s,();-]+{_SPECIES}\b{_NOT_THE_PATIENT}', re.I)
 _ANIMAL_TITLE = re.compile(rf'\b(?:in|of|from)\s+(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:[\w-]+\s+){{0,4}}?{_SPECIES}\b{_NOT_THE_PATIENT}|\bin (?:dogs|cats|horses|cattle)\b', re.I)
 
