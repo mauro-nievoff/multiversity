@@ -23,10 +23,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from multiversity.backfill import BackfillDownloader, _PartWriter, _read_jsonl
-from multiversity.case_rules import GROUP_ID, animal_cases, whom_about
+from multiversity.case_rules import GROUP_ID, about_animal, whom_about
 
 PARQUETS = ('abstracts', 'metadata', 'case_images', 'cases')
-PLAN_VERSION = 2   # a plan made with older rules is made again (the articles marked to stay are kept)
+PLAN_VERSION = 3   # a plan made with older rules is made again (the articles marked to stay are kept)
 KEEP_COLUMN = 'Keep as it is? (yes)'
 _LINK = 'https://pmc.ncbi.nlm.nih.gov/articles/'
 
@@ -81,7 +81,7 @@ class ReExtraction:
   # ---------- 1. What changes because of the published text ----------
 
   def plan(self):
-    """Applies the rules to the published texts. Returns the plan: {article_id: {'action', 'cases'}} for the articles that change,
+    """Applies the rules to the published texts. Returns the plan: {article_id: {'action'}} for the articles that change,
     and the list of articles whose case may be incomplete."""
     path = self._path('plan.json')
     if os.path.exists(path):
@@ -93,7 +93,6 @@ class ReExtraction:
     pmcids = images['patient_id'].map(_pmcid)
     not_charts = pmcids[images['image_type'] != 'chart'].value_counts().to_dict()
     total = pmcids.value_counts().to_dict()
-    per_case = images['patient_id'].value_counts().to_dict()
     with_rows = set(images['main_image'])
     pending = Counter()  # figures lost because of the dot in their name: they may give images to a group article
     for row in _rows(self.previous, 'case_images'):
@@ -104,20 +103,19 @@ class ReExtraction:
     for row in _rows(self.previous, 'cases'):
       article, cases = row['article_id'], row['cases'] or []
       title, mesh = info.get(article, ('', []))
-      animals = [c['case_id'] for c, animal in zip(cases, animal_cases([c['case_text'] or '' for c in cases], title, mesh)) if animal]
       action = lost = None
-      if animals:
-        action, lost = ('animal', total.get(article, 0)) if len(animals) == len(cases) else ('some animal cases', sum(per_case.get(c, 0) for c in animals))
-        changes[article] = {'action': action, 'cases': animals}
+      if cases and about_animal(cases[0]['case_text'] or '', title, mesh):  # the first case decides for the whole article
+        action, lost = 'animal', total.get(article, 0)
+        changes[article] = {'action': action}
       elif len(cases) == 1:
         about = whom_about(cases[0]['case_text'] or '')
         if about == 'one patient':
           single.append(article)
         elif about == 'no patient':
           action, lost = 'no patient', total.get(article, 0)
-          changes[article] = {'action': action, 'cases': [cases[0]['case_id']]}
+          changes[article] = {'action': action}
         else:
-          changes[article] = {'action': 'group', 'cases': [cases[0]['case_id']]}
+          changes[article] = {'action': 'group'}
           if not not_charts.get(article) and not pending[article]:
             action, lost = 'group of patients, without images', total.get(article, 0)
       if action:
@@ -255,11 +253,11 @@ class ReExtraction:
     wanted = {a for a in dots if changes.get(a, {}).get('action') not in ('animal', 'no patient')}
     metadata = {r['article_id']: r['article_metadata'] for r in _rows(self.previous, 'metadata') if r['article_id'] in wanted}
     for article in sorted(wanted):
-      change = changes.get(article, {'action': None, 'cases': []})
+      change = changes.get(article, {'action': None})
       record = to_download.setdefault(article, {'article_id': article, 'article_metadata': dict(metadata[article], abstract=None), 'cases': []})
       for c in dots[article]:
         lost = [f for f in c['case_image_list'] or [] if _stem_has_dot(f['file']) and f['image_id'] not in with_rows]
-        if not lost or (change['action'] == 'some animal cases' and c['case_id'] in change['cases']):
+        if not lost:
           continue
         counts['figures with a dot in the name'] += len(lost)
         case_id = c['case_id']
@@ -289,14 +287,13 @@ class ReExtraction:
     kept = self.kept_by_hand()
     changes = {a: c for a, c in self.plan()['changes'].items() if a not in kept}
     drop_article = {a for a, c in changes.items() if c['action'] in ('animal', 'no patient')}
-    drop_case = {x for c in changes.values() if c['action'] == 'some animal cases' for x in c['cases']}
     group = {a for a, c in changes.items() if c['action'] == 'group'}
 
     # Images: published rows keep their file_id
     old = pd.read_csv(os.path.join(self.previous, 'captions_and_labels.csv'), low_memory=False)
     pmcids = old['patient_id'].map(_pmcid)
     in_group = pmcids.isin(group)
-    gone = pmcids.isin(drop_article) | old['patient_id'].isin(drop_case) | (in_group & (old['image_type'] == 'chart'))
+    gone = pmcids.isin(drop_article) | (in_group & (old['image_type'] == 'chart'))
     rows = old[~gone].copy()
     new = creator.caption_df.copy()
     new_pmcids = new['patient_id'].map(_pmcid)
@@ -355,12 +352,6 @@ class ReExtraction:
           return {'article_id': article, 'case_images': [{'case_id': f'{article}_{GROUP_ID}', 'case_image_list': figures}]}
         if name == 'metadata':
           return {'article_id': article, 'article_metadata': dict(row['article_metadata'], case_amount=0)}
-      elif changes.get(article, {}).get('action') == 'some animal cases':
-        if name in ('cases', 'case_images'):
-          return {'article_id': article, name: [c for c in row[name] if c['case_id'] not in drop_case]}
-        if name == 'metadata':
-          m = row['article_metadata']
-          return {'article_id': article, 'article_metadata': dict(m, case_amount=(m.get('case_amount') or len(changes[article]['cases'])) - len(changes[article]['cases']))}
       return row
 
     for name in PARQUETS:
@@ -386,7 +377,7 @@ class ReExtraction:
       with open(os.path.join(self.previous, 'data_dictionary.csv'), 'rb') as src, open(os.path.join(out, 'data_dictionary.csv'), 'wb') as dst:
         dst.write(src.read())
     creator.caption_df = rows
-    result = {'removed_articles': sorted(drop_article), 'changed_articles': sorted((group - drop_article) | set(longer) | {_pmcid(c) for c in drop_case}),
+    result = {'removed_articles': sorted(drop_article), 'changed_articles': sorted((group - drop_article) | set(longer)),
               'removed_files': sorted(old.loc[gone, 'file'])}
     _write_json(os.path.join(out, 'changes.json'), result)
     count.update(longer=len(longer), added=len(added))

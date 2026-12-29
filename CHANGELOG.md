@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.2
+
+### Changed
+- Veterinary articles: the first case decides for the whole article. If it is about an animal, all its cases are left out; otherwise, all of them are considered human.
+
 ## 2.6.1
 
 ### Fixed

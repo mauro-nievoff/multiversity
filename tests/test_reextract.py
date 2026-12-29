@@ -139,15 +139,15 @@ def test_new_version(result):
   assert result['asked'] == ['PMC1000001', 'PMC1000002', 'PMC1000009', 'PMC3000001']
   # Removed: animals, no patient and the group without images; the one marked by hand stays
   assert set(result['removed']['article'].str.extract(r'(PMC\d+)')[0]) == {'PMC1000004', 'PMC1000005', 'PMC1000006', 'PMC1000007', 'PMC2000001'}
-  assert result['changes']['removed_articles'] == ['PMC1000004', 'PMC1000005', 'PMC1000007']
+  assert result['changes']['removed_articles'] == ['PMC1000004', 'PMC1000005', 'PMC1000006', 'PMC1000007']   # PMC1000006: its first case is a cat
   cases = read(out, 'cases')
-  assert set(cases) == set(ARTICLES) - {'PMC1000004', 'PMC1000005', 'PMC1000007'} | {'PMC3000001'}
+  assert set(cases) == set(ARTICLES) - {'PMC1000004', 'PMC1000005', 'PMC1000006', 'PMC1000007'} | {'PMC3000001'}
   assert 'The mass was removed (Figure 2).' in cases['PMC1000001'][0]['case_text']
   old = read(result['published'], 'cases')
   for same in ('PMC1000002', 'PMC1000008', 'PMC1000009', 'PMC2000001'):   # PMC1000009: PMC's text changed, so it is not touched
     assert cases[same] == old[same]
-  assert cases['PMC1000003'] == [] and [c['case_id'] for c in cases['PMC1000006']] == ['PMC1000006_02']
-  assert read(out, 'metadata')['PMC1000006']['case_amount'] == 1 and read(out, 'metadata')['PMC1000003']['case_amount'] == 0
+  assert cases['PMC1000003'] == []
+  assert read(out, 'metadata')['PMC1000003']['case_amount'] == 0
   assert read(out, 'abstracts')['PMC3000001'] == 'An abstract.'
 
   df = pd.read_csv(f'{out}/captions_and_labels.csv')
@@ -156,7 +156,6 @@ def test_new_version(result):
     'PMC1000001_01': ['PMC1000001_f1_undivided_1_1.webp', 'PMC1000001_f2_undivided_1_1.webp'],          # the figure of the new section
     'PMC1000002_01': ['PMC1000002_f1_undivided_1_1.webp'],
     'PMC1000003_img01': ['PMC1000003_f1_undivided_1_1.webp'], 'PMC1000003_img02': ['PMC1000003_f3_undivided_1_1.webp'],
-    'PMC1000006_02': ['PMC1000006_f2_undivided_1_1.webp'],
     'PMC1000008_01': ['PMC1000008_10.1_x-fig1_undivided_1_1.webp'], 'PMC1000008_02': ['PMC1000008_f2_undivided_1_1.webp'],   # the name with a dot
     'PMC1000009_01': ['PMC1000009_f1_undivided_1_1.webp'], 'PMC2000001_01': ['PMC2000001_f1_undivided_1_1.webp'],
     'PMC3000001_01': ['PMC3000001_f1_undivided_1_1.webp'],
@@ -171,7 +170,7 @@ def test_new_version_passes_the_release_checks(result):
   fewer = dict(result['changes'], removed_articles=result['changes']['removed_articles'][1:])
   assert any('keeps every previous article' in c for c, _ in failed(fewer))
   summary = validate(result['published'], result['out'], ['CC BY'], result['changes']).summary
-  assert summary['articles_removed'] == 3 and summary['articles_added'] == 1 and summary['images_added'] == 3 and summary['images_removed'] == 5
+  assert summary['articles_removed'] == 4 and summary['articles_added'] == 1 and summary['images_added'] == 3 and summary['images_removed'] == 6
   assert summary['images_without_case'] == 2 and summary['changed_zips'] == ['PMC1', 'PMC3']
 
 

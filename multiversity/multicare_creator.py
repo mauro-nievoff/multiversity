@@ -24,7 +24,7 @@ from collections import Counter
 import sys
 import pyarrow as pa
 from multiversity import _pubmed
-from multiversity.case_rules import GROUP_ID, animal_cases, body_headings, body_paragraphs, cases_of_review, complete_case, is_systematic_review, whom_about
+from multiversity.case_rules import GROUP_ID, about_animal, body_headings, body_paragraphs, cases_of_review, complete_case, is_systematic_review, whom_about
 from multiversity._http import HEADERS
 import pyarrow.parquet as pq
 import cv2
@@ -1698,7 +1698,8 @@ class CaseReportDownloader():
       article_dict['cases'] = self._explode_list(article_dict['cases'])
       article_dict['cases'] = self._merge_paragraphs(article_dict['cases'])
       article_dict['cases'] = self._reduce_noise_by_title(title = article_dict['title'], cases = article_dict['cases'], soup = soup)
-      article_dict['cases'] = [c for c, animal in zip(article_dict['cases'], animal_cases(article_dict['cases'], article_dict['title'], mesh_terms)) if not animal]
+      if article_dict['cases'] and about_animal(article_dict['cases'][0], article_dict['title'], mesh_terms):  # the first case decides for the whole article
+        article_dict['cases'] = []
       article_dict['caption_dicts'] = [{'tag': caption_soup.parent.find('infon', {'key':'id'}).text,
                                         'caption': caption_soup.parent.find('text').text,
                                         'file': caption_soup.parent.find('infon', {'key': 'file'}).text,
