@@ -2,6 +2,7 @@
 All the texts are made up."""
 import json
 import os
+import time
 from unittest import mock
 from xml.sax.saxutils import escape
 
@@ -174,6 +175,16 @@ def test_systematic_review_with_its_own_case_is_kept_without_the_review(heading)
 ])
 def test_about_animal(text, title, mesh, expected):
   assert about_animal(text, title, mesh) == expected
+
+
+def test_rules_are_fast_on_long_and_strange_texts():
+  # One of these took minutes with an earlier version of the animal pattern
+  texts = ['A 45-year-old, ' + 'x' * 3000, 'A 45-year-old, ' + 'abcdefghij-klmnop ' * 400, 'A 45-year-old, right-handed individual underwent extracorporeal cholecystectomy previously. ' * 20,
+           '1 ' * 3000, 'the a ' * 3000, '2-year-old ' * 800, 'patient ' * 3000, '- ' * 3000]
+  start = time.perf_counter()
+  for text in texts:
+    about_animal(text), whom_about(text)
+  assert time.perf_counter() - start < 5
 
 
 def test_animal_cases_are_left_out():

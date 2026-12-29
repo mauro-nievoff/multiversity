@@ -168,7 +168,9 @@ _SPECIES = (r'(?:dogs?|cats?|kittens?|pupp(?:y|ies)|horses?|mares?|geldings?|sta
             r'|retrievers?|terriers?|shepherds?|spaniels?|poodles?|bulldogs?|dachshunds?|rottweilers?|beagles?|collies?|huskys?|huskies|chihuahuas?|shih[ -]tzus?|schnauzers?|mastiffs?|shorthairs?|longhairs?|crossbreeds?)')
 _HUMAN = re.compile(r'\b(?:man|woman|men|women|boy|girl|gentleman|lady|child|children)\b', re.I)
 _NOT_THE_PATIENT = r'(?!\s+(?:bites?|scratch|owners?|lovers?|handlers?|scans?|breeders?|farm|allerg|hair|dander|saliva|riding|model))'
-_ANIMAL_WITH_AGE = re.compile(rf'\b{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,.\d-]*(?!(?:man|woman|boy|girl|gentleman|lady|child|patient|farmer|son|daughter)\b)[\w-]+(?:\.\d+)?){{0,8}}?[\s,()-]+{_SPECIES}\b{_NOT_THE_PATIENT}', re.I)
+# Words and separators have no characters in common, so there is only one way to split a text and the search is always fast
+_ANIMAL_WITH_AGE = re.compile(rf'\b{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,();-]+(?!(?:man|woman|boy|girl|gentleman|lady|child|patient|farmer|son|daughter)\b)[^\s,();-]+){{0,10}}?'
+                              rf'[\s,();-]+{_SPECIES}\b{_NOT_THE_PATIENT}', re.I)
 _ANIMAL_TITLE = re.compile(rf'\b(?:in|of|from)\s+(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:[\w-]+\s+){{0,4}}?{_SPECIES}\b{_NOT_THE_PATIENT}|\bin (?:dogs|cats|horses|cattle)\b', re.I)
 
 
