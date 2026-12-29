@@ -149,9 +149,13 @@ def _match_pmc_cloud_key(file_name, keys):
     for key, base in basenames:
       if base == candidate:
         return key
-  stem = file_name.split('.')[0].lower()
+  # Same name with another image extension. Only image extensions are removed, because the name itself can have dots (10.1177_...-fig1.jpg).
+  def stem(name):
+    while name.lower().endswith(_IMAGE_EXTENSIONS):
+      name = os.path.splitext(name)[0]
+    return name.lower()
   for key, base in basenames:
-    if base.lower().endswith(_IMAGE_EXTENSIONS) and base.split('.')[0].lower() == stem:
+    if base.lower().endswith(_IMAGE_EXTENSIONS) and stem(base) == stem(file_name):
       return key
   return None
 
@@ -2497,7 +2501,7 @@ class CaptionPreprocessor():
           subcaption_dict['subcaption_order'] = i+1
         article_id = subcaption_dict['image_id'].split('_')[0]
         file_name = '_'.join(subcaption_dict['image_id'].split('_')[2:])
-        subcaption_dict['subcaption_id'] = f"{article_id}_{'.'.join(file_name.split('.')[:-1])}_{subcaption_dict['reference'].split('_')[0]}_{subcaption_dict['subcaption_order']}_{subcaption_dict['subcaption_amount']}.{file_name.split('.')[1]}"
+        subcaption_dict['subcaption_id'] = f"{article_id}_{'.'.join(file_name.split('.')[:-1])}_{subcaption_dict['reference'].split('_')[0]}_{subcaption_dict['subcaption_order']}_{subcaption_dict['subcaption_amount']}.{file_name.split('.')[-1]}"
         self.subcaption_dicts.append(subcaption_dict)
 
     self.label_dataset = pd.DataFrame(self.subcaption_dicts)
