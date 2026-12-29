@@ -26,6 +26,8 @@ import pandas as pd
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from multiversity.case_rules import IMAGE_WITHOUT_CASE
+
 PARQUETS = ['abstracts', 'metadata', 'case_images', 'cases']
 FLAT_FILES = [f'{p}.parquet' for p in PARQUETS] + ['captions_and_labels.csv', 'data_dictionary.csv']
 LIST_COLUMNS = ['case_substring', 'ml_labels_for_supervised_classification', 'gt_labels_for_semisupervised_classification']
@@ -168,6 +170,18 @@ def validate(previous, new, allowed_licenses):
         orphans = set(new_df['patient_id'].str.split('_').str[0]) - new_articles
         r.expect(not orphans, 'every image belongs to an article in metadata.parquet', f'{len(orphans)} orphan PMCIDs' if orphans else '')
 
+        # Images without a case (PMC123_img01) come from articles about a group of patients: one id per image, never in cases.parquet
+        case_ids = {c['case_id'] for cs in pq.read_table(os.path.join(new, 'cases.parquet'), columns=['cases']).column('cases').to_pylist() for c in cs or []}
+        no_case = new_df['patient_id'].str.contains(IMAGE_WITHOUT_CASE)
+        added = ~new_df['file'].isin(set(old_df['file']))
+        lost = set(new_df.loc[added & ~no_case, 'patient_id']) - case_ids
+        r.expect(not lost, 'every new image has a case, or an id of image without case', f'{len(lost)} without, e.g. {sorted(lost)[:3]}' if lost else '')
+        repeated = new_df.loc[no_case, 'patient_id'].duplicated().sum()
+        r.expect(not repeated and not case_ids & set(new_df.loc[no_case, 'patient_id']), 'images without a case have their own id and no case', f'{repeated} repeated ids' if repeated else f'{no_case.sum():,} images')
+        if 'image_type' in new_df:
+            charts = (no_case & (new_df['image_type'] == 'chart')).sum()
+            r.expect(charts == 0, 'no charts among the images without a case', f'{charts} charts' if charts else '')
+
     # 4. Images on disk match the CSV exactly, in the PMCn/PMCnm/ layout, as .webp
     on_disk = image_files(new)
     listed = set(new_df['file'])
@@ -206,6 +220,7 @@ def validate(previous, new, allowed_licenses):
         'articles': len(new_articles or []), 'articles_added': len((new_articles or set()) - old_articles),
         'patients': n_cases, 'patients_added': n_cases - n_old_cases,
         'images': len(new_df), 'images_added': len(new_df) - len(old_df),
+        'images_without_case': int(new_df['patient_id'].str.contains(IMAGE_WITHOUT_CASE).sum()) if 'patient_id' in new_df else 0,
         'year_range': [years[0], years[-1]] if years else None,
         'articles_per_year_last_5': {str(k): v for k, v in sorted(Counter(years).items())[-5:]},
         'images_by_license': {str(k): int(v) for k, v in new_df['license'].value_counts().items()} if 'license' in new_df else {},

@@ -10,6 +10,7 @@ from IPython.display import Image, Markdown, display
 from PIL import Image as PILImage
 import io
 
+from multiversity.case_rules import IMAGE_WITHOUT_CASE
 from multiversity.zenodo import download_record, latest_record_id, record_version, record_files
 from multiversity.remote_images import RemoteImages
 
@@ -184,7 +185,7 @@ class MedicalDatasetCreator():
       - 'matching_case': Used for captions. It can be either True (if the casing from the search term is relevant) or False (if not).
     - dataset_type (str): Required type of dataset. It can be either 'text', 'image', 'multimodal' or 'case_series'. All the dataset types will include a readme.txt, an article_metadata.json and a reference_list.json (with citation information from case report articles).
       - text: The dataset contains a csv file with case_id, pmcid, case_text, age and gender of the patient.
-      - image: The dataset contains a folder with images, and a json file with file_id, file_path, labels, caption, main_image_link (from PMC), case_id, license, split_during_preprocessing (True if the raw image included more than one sub images).
+      - image: The dataset contains a folder with images, and a json file with file_id, file_path, labels, caption, main_image_link (from PMC), case_id, license, split_during_preprocessing (True if the raw image included more than one sub images). It also includes images without a clinical case, from articles that describe a group of patients: each one has its own case_id, like PMC123_img01, which does not identify a patient.
       - multimodal: The dataset contains a combination of the files frmo text and image datasets.
       - case_series: The dataset contains a folder with images (there is one folder per patient), and a csv file with cases including case_id, pmcid, case_text, age, gender, link to the case report article, amount_of_images for the specific case, and image_folder.
     - image_token (str): the token used to replace figure references mentioned in case text (e.g. if it is set to <image_token>, 'there is a mass in Figure 1' will become 'there is a mass in <image_token>'). If None (default value), the corresponding image file name is used as an image token.
@@ -355,6 +356,14 @@ class MedicalDatasetCreator():
       common_pmcids = set([m['pmcid'] for m in self.filtered_metadata]) & set([c['case_id'].split('_')[0] for c in self.filtered_cases])
       common_cases = set([c['case_id'] for c in self.filtered_cases])
 
+    ### Images without a case (from articles about a group of patients, with ids like PMC123_img01) are only included in image datasets.
+    ### If there is any filter by age, gender or case text they are left out, because that information does not exist for them.
+    if self.dataset_type == 'image' and not self.case_filter_list:
+      article_pmcids = set([m['pmcid'] for m in self.filtered_metadata])
+      without_case = set(i for i in self.filtered_image_metadata_df['patient_id'] if IMAGE_WITHOUT_CASE.search(i) and i.split('_')[0] in article_pmcids)
+      common_cases = common_cases | without_case
+      common_pmcids = common_pmcids | set(i.split('_')[0] for i in without_case)
+
     ### Images are capped at max_images (picked at random, with a fixed seed so the same filters give the same subset)
     self.matching_images = None
     self._cap_hint_shown = False
@@ -385,7 +394,7 @@ class MedicalDatasetCreator():
 
     ### The case.csv file is created
     self.filtered_cases = [c for c in self.filtered_cases if ((c['case_id'].split('_')[0] in common_pmcids) and (c['case_id'] in common_cases))]
-    self.case_df = pd.DataFrame(self.filtered_cases)
+    self.case_df = pd.DataFrame(self.filtered_cases, columns = None if self.filtered_cases else ['case_id', 'case_text', 'age', 'gender'])
     self.case_df['pmcid'] = self.case_df['case_id'].apply(lambda x: x.split('_')[0])
     self.case_df = self.case_df[['case_id', 'pmcid', 'gender', 'age', 'case_text']]
     if self.dataset_type in ['text', 'multimodal']:
@@ -676,9 +685,11 @@ Dataset Information:
     case_id = self.filtered_image_metadata_df['case_id'][image_index]
 
     case_row = self.case_df[self.case_df['case_id'] == case_id]
-    gender = case_row['gender'].values[0]
-    age = case_row['age'].values[0]
-    case_text = case_row['case_text'].values[0]
+    has_case = len(case_row) > 0  # images of articles about a group of patients have no case
+    if has_case:
+      gender = case_row['gender'].values[0]
+      age = case_row['age'].values[0]
+      case_text = case_row['case_text'].values[0]
 
     pmcid = case_id.split('_')[0]
     for r in self.reference_list:
@@ -686,11 +697,14 @@ Dataset Information:
         citation = r
         break
 
-    display(Markdown(f"**Case {case_id}:**"))
-    display(f"Gender: {gender}")
-    display(f"Age: {age}")
-    display(f"Clinical Case:")
-    display(case_text)
+    if has_case:
+      display(Markdown(f"**Case {case_id}:**"))
+      display(f"Gender: {gender}")
+      display(f"Age: {age}")
+      display(f"Clinical Case:")
+      display(case_text)
+    else:
+      display(Markdown(f"**Image {case_id}** (from an article about a group of patients, without a clinical case)"))
     display(Markdown(f"**Image:**"))
     # Open the image using Pillow
     img = PILImage.open(image_path)

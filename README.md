@@ -94,6 +94,8 @@ Use `'operator': 'any'` to match any keyword, or `'operator': 'all'` (default) t
 | `image` | Image classification dataset |
 | `case_series` | Groups of related cases |
 
+Some images may have a `case_id` like `PMC123_img01`. They come from articles that describe a group of patients, so there is no individual clinical case, and the id identifies the image, not a patient. They are only included in `image` datasets, and only if you don't filter by age, gender or case text.
+
 ---
 
 ## 🔄 Updating the Dataset (maintainers)

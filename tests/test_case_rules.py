@@ -1,0 +1,249 @@
+"""Rules for the case texts: completing a case, articles about a group of patients, and titles with review/study.
+All the texts are made up."""
+import json
+import os
+from unittest import mock
+from xml.sax.saxutils import escape
+
+import pandas as pd
+import pyarrow.parquet as pq
+import pytest
+
+import multiversity.multicare_creator as mcc
+from conftest import image_path, write_image
+from multiversity.case_rules import whom_about
+from multiversity.multicare_dataset import MedicalDatasetCreator
+from multiversity.release_check import validate
+
+
+# ---------- A small BioC article ----------
+
+def bioc(title, body, figures=3):
+  """body: list of (section_type, type, text)."""
+  rows = [('TITLE', 'front', title, {'license': 'CC BY', 'kwd': 'a, b'}), ('ABSTRACT', 'abstract', 'A 45-year-old man (Figure 9).', {})]
+  rows += [(s, t, x, {}) for s, t, x in body]
+  rows += [('FIG', 'fig_caption', f'Caption of figure {n}.', {'file': f'f{n}.jpg', 'id': f'F{n}'}) for n in range(1, figures + 1)]
+  passages = ''
+  for section, kind, text, extra in rows:
+    infons = ''.join(f'<infon key="{k}">{escape(v)}</infon>' for k, v in {'section_type': section, 'type': kind, **extra}.items())
+    passages += f'<passage>{infons}<offset>0</offset><text>{escape(text)}</text></passage>'
+  return f'<?xml version="1.0"?><collection><document><id>123</id>{passages}</document></collection>'.encode()
+
+
+def process(title, body, figures=3):
+  crd = object.__new__(mcc.CaseReportDownloader)
+  crd.license_types = ['CC BY']
+  return crd._process_article('1', {'pmcid': 'PMC123'}, metadata={'pmcid': 'PMC123', 'keywords': [], 'abstract': 'x'}, bioc_xml=bioc(title, body, figures))
+
+
+CASE = [('CASE', 'title_1', 'Case report'), ('CASE', 'paragraph', 'A 45-year-old man presented with pain (Figure 1).')]
+TREATMENT = [('METHODS', 'title_1', 'Treatment'), ('METHODS', 'paragraph', 'He had surgery.'), ('METHODS', 'paragraph', 'The mass was removed (Figure 2).')]
+OUTCOME = [('RESULTS', 'title_1', 'Outcome'), ('RESULTS', 'paragraph', 'He recovered well.')]
+DISCUSSION = [('DISCUSS', 'title_1', 'Discussion'), ('DISCUSS', 'paragraph', 'This is rare (Figure 3).')]
+
+
+def figures_of(record):
+  return [i['file'] for c in record['cases'] for i in c['case_image_list']]
+
+
+# ---------- Completing a case ----------
+
+def test_sections_that_cite_missing_figures_complete_the_case():
+  status, r = process('A rare mass', CASE + TREATMENT + OUTCOME + DISCUSSION)
+  text = r['cases'][0]['case_text']
+  assert status == 'ok' and 'He had surgery.' in text and 'The mass was removed (Figure 2).' in text
+  assert 'recovered well' not in text                       # after the last section with a missing figure
+  assert 'This is rare' not in text                         # discussions are never added...
+  assert figures_of(r) == ['f1.jpg', 'f2.jpg']              # ...so a figure cited only there stays out
+
+
+def test_a_case_with_all_its_figures_does_not_change():
+  _, r = process('A rare mass', CASE + TREATMENT[:2] + OUTCOME + DISCUSSION, figures=1)
+  assert r['cases'][0]['case_text'] == CASE[1][2]
+
+
+def test_nothing_is_added_after_a_discussion():
+  _, r = process('A rare mass', CASE + DISCUSSION + TREATMENT)
+  assert r['cases'][0]['case_text'] == CASE[1][2] and figures_of(r) == ['f1.jpg']
+
+
+def test_a_section_in_the_middle_of_the_case_keeps_its_place():
+  body = CASE + [('RESULTS', 'title_1', 'Pathology'), ('RESULTS', 'paragraph', 'Spindle cells (Figure 2).'),
+                 ('CASE', 'title_1', 'Follow-up'), ('CASE', 'paragraph', 'He is well.')]
+  _, r = process('A rare mass', body, figures=2)
+  assert r['cases'][0]['case_text'].split('\n') == [CASE[1][2], 'Spindle cells (Figure 2).', 'He is well.']
+
+
+def test_results_are_not_added_when_there_are_several_patients():
+  body = CASE + [('RESULTS', 'title_1', 'Results'), ('RESULTS', 'paragraph', 'Patients and patients, 30 patients and 40 cases of other patients in women, men, children (Figure 2).' * 2)]
+  _, r = process('A rare mass', body)
+  assert r['cases'][0]['case_text'] == CASE[1][2]
+
+
+def test_articles_with_several_cases_do_not_change():
+  body = CASE + [('CASE', 'paragraph', 'A 30-year-old woman presented with fever.')] + TREATMENT
+  _, r = process('Two masses', body)
+  assert len(r['cases']) == 2 and all('surgery' not in c['case_text'] for c in r['cases'])
+
+
+# ---------- Whom a text is about ----------
+
+@pytest.mark.parametrize('text, expected', [
+  ('A 45-year-old man presented with pain. He was treated.', 'one patient'),
+  ('Twenty patients were included. Most patients were women. The mean age of the patients was 40.', 'several patients'),
+  ('Two-year-old tea plants were grown in the laboratory for two weeks.', 'no patient'),
+  ('A 66-year-old woman presented with lesions. Patients with this disease, unlike other patients, are often men. Cases in women and children are rare; patients and cases vary.', 'one patient'),
+])
+def test_whom_about(text, expected):
+  assert whom_about(text) == expected
+
+
+GROUP = [('CASE', 'title_1', 'Case series'), ('CASE', 'paragraph', 'Twenty patients were included. The patients were 40 years old on average, and most patients were women (Figures 1 and 2).')]
+
+
+def test_group_article_keeps_its_images_without_a_case():
+  status, r = process('A case series', GROUP)
+  assert status == 'ok' and r['article_metadata']['case_amount'] == 0
+  assert r['cases'][0]['case_id'] == 'PMC123_img' and r['cases'][0]['about_group']
+  assert figures_of(r) == ['f1.jpg', 'f2.jpg'] and all(i['text_references'] == [] for i in r['cases'][0]['case_image_list'])
+
+
+def test_group_article_without_images_is_empty():
+  assert process('A case series', GROUP, figures=0)[0] == 'empty'
+
+
+def test_article_without_patients_is_empty():
+  body = [('METHODS', 'title_1', 'Case study'), ('METHODS', 'paragraph', 'Two-year-old tea plants were grown (Figure 1).'), ('RESULTS', 'title_1', 'Results')]
+  assert process('A case study of tea', body)[0] == 'empty'
+
+
+# ---------- Titles with review/study ----------
+
+def test_case_report_with_review_in_the_title_is_kept():
+  assert process('Rare mass: literature review', CASE + DISCUSSION)[0] == 'ok'
+
+
+@pytest.mark.parametrize('title, body', [
+  ('Rare masses: a systematic review', CASE),
+  ('Rare masses: a study', [('METHODS', 'title_1', 'Methods'), ('METHODS', 'paragraph', 'A 45-year-old man took part (Figure 1).')]),
+  ('Rare masses: a study', GROUP),
+])
+def test_other_reviews_and_studies_stay_out(title, body):
+  assert process(title, body)[0] == 'empty'
+
+
+# ---------- Group images after cropping and classification ----------
+
+def record(pmcid, group, files):
+  case_id = f'{pmcid}_img' if group else f'{pmcid}_01'
+  case = {'case_id': case_id, 'case_text': 'Text.', 'age': 45, 'gender': 'Male',
+          'case_image_list': [{'caption': 'c', 'file': f, 'tag': 'F1', 'image_id': f'{case_id}_{f}', 'text_references': []} for f in files]}
+  metadata = {'title': 'T', 'year': '2025', 'license': 'CC BY', 'pmcid': pmcid, 'abstract': 'A', 'keywords': ['k'], 'mesh_terms': ['m'], 'major_mesh_terms': [],
+              'doi': '1', 'pmid': '1', 'authors': ['A'], 'journal': 'J', 'journal_detail': '2025.', 'link': 'l', 'case_amount': int(not group)}
+  return {'article_id': pmcid, 'article_metadata': metadata, 'cases': [dict(case, about_group=True) if group else case]}
+
+
+@pytest.fixture
+def finished(tmp_path):
+  """One normal article, a group article with two panels, a photo and a chart, and a group article with only a chart."""
+  main = tmp_path / 'whole'
+  (main / 'images' / 'data_splits').mkdir(parents=True)
+  mc = object.__new__(mcc.MulticareCreator)
+  mc.main_folder, mc.crd = str(main), mock.Mock(main_folder=str(main))
+  mc.crd.dataset = [record('PMC1000001', False, ['f1.jpg']), record('PMC1000002', True, ['f1.jpg', 'f2.jpg', 'f3.jpg']), record('PMC1000003', True, ['f1.jpg'])]
+  mc._manage_dataset_files()
+  images = [('PMC1000001_01', 'f1', 'undivided_1_1', 'radiology'), ('PMC1000002_img', 'f1', 'a_1_2', 'pathology'), ('PMC1000002_img', 'f1', 'b_2_2', 'pathology'),
+            ('PMC1000002_img', 'f2', 'undivided_1_1', 'chart'), ('PMC1000002_img', 'f3', 'undivided_1_1', 'radiology'), ('PMC1000003_img', 'f1', 'undivided_1_1', 'chart')]
+  rows = []
+  for i, (patient, figure, part, kind) in enumerate(images):
+    file = f"{patient.split('_')[0]}_{figure}_{part}.webp"
+    write_image(image_path(str(main), file), 'webp')
+    rows.append({'file_id': f'file_{i:07d}', 'file': file, 'file_path': image_path(str(main), file), 'main_image': f'{patient}_{figure}.jpg', 'image_component': part.split('_')[0],
+                 'patient_id': patient, 'license': 'CC BY', 'file_size': os.path.getsize(image_path(str(main), file)), 'caption': 'CT.', 'case_substring': '[]', 'image_type': kind,
+                 'image_subtype': '', 'radiology_region': '', 'radiology_region_granular': '', 'radiology_view': '',
+                 'ml_labels_for_supervised_classification': f"['{kind}']", 'gt_labels_for_semisupervised_classification': '[]', 'main_image_link': 'l'})
+  mc.caption_df = pd.DataFrame(rows)
+  mc._finish_group_images()
+  mc.caption_df.drop(columns='file_path').to_csv(main / 'captions_and_labels.csv', index=False)
+  return mc, str(main)
+
+
+def test_each_group_image_gets_its_own_id_and_charts_are_removed(finished):
+  mc, main = finished
+  assert mc.caption_df['patient_id'].tolist() == ['PMC1000001_01', 'PMC1000002_img01', 'PMC1000002_img02', 'PMC1000002_img03']
+  assert mc.caption_df['main_image'].tolist()[1:3] == ['PMC1000002_img_f1.jpg'] * 2      # panels of one figure can still be found
+  assert not os.path.exists(image_path(main, 'PMC1000002_f2_undivided_1_1.webp'))
+
+
+def test_group_articles_have_no_case_and_disappear_without_images(finished):
+  _, main = finished
+  cases = pq.read_table(f'{main}/cases.parquet').to_pydict()
+  assert cases['article_id'] == ['PMC1000001', 'PMC1000002'] and [len(c) for c in cases['cases']] == [1, 0]
+  for name in ('metadata', 'abstracts', 'case_images'):
+    assert pq.read_table(f'{main}/{name}.parquet')['article_id'].to_pylist() == cases['article_id']
+
+
+def creator(finished, tmp_path):
+  with open(os.path.join(finished[1], 'zenodo_record.json'), 'w') as fh:
+    json.dump({'record_id': '1', 'version': 'test', 'images': 'all'}, fh)
+  return MedicalDatasetCreator(directory=str(tmp_path / 'subsets'), master_dataset_path=finished[1], images='all')
+
+
+def read_ids(tmp_path, name):
+  return pd.read_json(tmp_path / 'subsets' / name / 'image_metadata.json', lines=True)['case_id'].tolist()
+
+
+def test_image_datasets_include_images_without_a_case(finished, tmp_path):
+  mdc = creator(finished, tmp_path)
+  mdc.create_dataset('all', [], dataset_type='image')
+  assert read_ids(tmp_path, 'all') == ['PMC1000001_01', 'PMC1000002_img01', 'PMC1000002_img02', 'PMC1000002_img03']
+  assert {r['pmcid'] for r in mdc.reference_list} == {'PMC1000001', 'PMC1000002'}   # the source can always be cited
+  mdc.display_example(1)
+  mdc.create_dataset('pathology', [{'field': 'label', 'string_list': ['pathology']}], dataset_type='image')
+  assert read_ids(tmp_path, 'pathology') == ['PMC1000002_img01', 'PMC1000002_img02']
+
+
+@pytest.mark.parametrize('kind, filters', [('multimodal', []), ('image', [{'field': 'min_age', 'string_list': ['18']}])])
+def test_other_datasets_and_case_filters_leave_them_out(finished, tmp_path, kind, filters):
+  mdc = creator(finished, tmp_path)
+  mdc.create_dataset('subset', filters, dataset_type=kind)
+  assert read_ids(tmp_path, 'subset') == ['PMC1000001_01']
+
+
+@pytest.mark.parametrize('kind', ['text', 'case_series', 'multimodal'])
+def test_cases_are_only_real_cases(finished, tmp_path, kind):
+  mdc = creator(finished, tmp_path)
+  mdc.create_dataset('subset', [], dataset_type=kind)
+  assert pd.read_csv(tmp_path / 'subsets' / 'subset' / 'cases.csv')['case_id'].tolist() == ['PMC1000001_01']
+
+
+def test_release_check_accepts_them_and_catches_repeated_ids(finished, previous_version, tmp_path):
+  _, main = finished
+  for n in range(1, 10):
+    os.makedirs(f'{main}/PMC{n}', exist_ok=True)
+  pd.DataFrame({'file': ['captions_and_labels.csv'], 'field': ['file_id']}).to_csv(f'{main}/data_dictionary.csv', index=False)
+  def problems():
+    return [c for s, c, _ in validate(previous_version, main, ['CC BY']).rows if s == 'FAIL' and ('without a case' in c or 'has a case' in c)]
+  assert problems() == []
+  df = pd.read_csv(f'{main}/captions_and_labels.csv')
+  df.assign(patient_id=df['patient_id'].replace('PMC1000002_img02', 'PMC1000002_img01')).to_csv(f'{main}/captions_and_labels.csv', index=False)
+  assert problems() == ['images without a case have their own id and no case']
+  df.assign(patient_id=df['patient_id'].replace('PMC1000002_img02', 'PMC1000002_77')).to_csv(f'{main}/captions_and_labels.csv', index=False)
+  assert problems() == ['every new image has a case, or an id of image without case']
+
+
+def test_captions_of_a_group_article_get_the_group_id(tmp_path):
+  _, r = process('A case series', GROUP)
+  cp = mcc.CaptionPreprocessor([r])
+  cp.create_subcaption_dataset()
+  df = object.__new__(mcc.MulticareCreator)._label_dataset_fix(cp.label_dataset)
+  assert df['patient_id'].tolist() == ['PMC123_img'] * 2 and df['file'].tolist() == ['PMC123_f1_undivided_1_1.jpg', 'PMC123_f2_undivided_1_1.jpg']
+
+
+def test_group_articles_fit_the_files_of_the_previous_version(finished, previous_version):
+  mc, main = finished
+  mc.previous_version_directory = previous_version
+  mc._update_parquet_files()
+  cases = pq.read_table(f'{main}/cases.parquet').to_pydict()
+  assert dict(zip(cases['article_id'], map(len, cases['cases'])))['PMC1000002'] == 0
+  assert pq.read_schema(f'{main}/cases.parquet').equals(pq.read_schema(f'{previous_version}/cases.parquet'), check_metadata=False)
