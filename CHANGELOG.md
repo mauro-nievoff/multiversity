@@ -12,6 +12,9 @@ These rules apply to newly downloaded articles; articles already in the dataset 
 - `MedicalDatasetCreator`: image datasets include the images without a case, unless there is a filter by age, gender or case text. Text, multimodal and case series datasets do not include them.
 - `release_check`: every new image needs a case or an id of image without case, those ids cannot be repeated, and there cannot be charts among them. The summary counts them (`images_without_case`).
 
+### Fixed
+- `lxml`, needed to read the articles, is now installed with the library. Without it, every article ended as an error (Google Colab already includes it).
+
 ### Added
 - `multiversity.case_rules`: the rules above, as functions that can be used on their own.
 

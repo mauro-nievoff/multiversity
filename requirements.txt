@@ -2,6 +2,7 @@ biopython
 beautifulsoup4
 huggingface_hub
 ipython
+lxml
 numpy
 opencv-python
 owlready2
