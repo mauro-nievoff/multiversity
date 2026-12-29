@@ -24,6 +24,7 @@ from collections import Counter
 import sys
 import pyarrow as pa
 from multiversity import _pubmed
+from multiversity.case_rules import GROUP_ID, about_animal, body_headings, body_paragraphs, cases_of_review, complete_case, is_systematic_review, whom_about
 from multiversity._http import HEADERS
 import pyarrow.parquet as pq
 import cv2
@@ -480,6 +481,7 @@ class MulticareCreator():
       if col in self.caption_df.columns:
         self.caption_df[col] = self.caption_df[col].apply(lambda x: ast.literal_eval(x) if ((isinstance(x, str)) and (len(x) > 0) and (x[0] == '[')) else x)
     self.caption_df['gt_labels_for_semisupervised_classification'] = self.caption_df.apply(lambda x: self._filter_by_incompatibilities(x), axis = 1)
+    self._finish_group_images()
     self.caption_df.to_csv(f'{self.crd.main_folder}/captions_and_labels.csv', index = False)
     if remove_temp_files:
       self._remove_temporary_files()
@@ -549,6 +551,36 @@ class MulticareCreator():
 
   ### Auxiliary methods
 
+  def _finish_group_images(self):
+
+    '''Method used for the images of articles about a group of patients (patient_id 'PMC123_img').
+    Charts are removed, and each of the other images gets its own id (PMC123_img01, PMC123_img02...), because it is not known
+    which images belong to the same patient. Articles left without cases and images are removed from the parquet files.'''
+
+    case_table = pq.read_table(os.path.join(self.main_folder, 'cases.parquet')).to_pydict()
+    without_case = {a for a, c in zip(case_table['article_id'], case_table['cases']) if len(c) == 0}
+    if not without_case:
+      return
+
+    in_group = self.caption_df['patient_id'].str.endswith(f'_{GROUP_ID}')
+    charts = in_group & (self.caption_df['image_type'] == 'chart') if 'image_type' in self.caption_df.columns else in_group & False
+    for path in self.caption_df.loc[charts, 'file_path']:
+      if os.path.exists(path):
+        os.remove(path)
+    self.caption_df = self.caption_df[~charts].reset_index(drop = True)
+    in_group = self.caption_df['patient_id'].str.endswith(f'_{GROUP_ID}')
+    numbers = self.caption_df[in_group].groupby('patient_id').cumcount() + 1
+    self.caption_df.loc[in_group, 'patient_id'] = self.caption_df.loc[in_group, 'patient_id'] + numbers.map('{:02d}'.format)
+
+    empty = without_case - set(self.caption_df['patient_id'].str.split('_').str[0])
+    if empty:
+      for file_name in ['abstracts', 'metadata', 'case_images', 'cases']:
+        path = os.path.join(self.main_folder, f'{file_name}.parquet')
+        table = pq.read_table(path)
+        keep = [a not in empty for a in table.column('article_id').to_pylist()]
+        pq.write_table(table.filter(pa.array(keep)), path)
+    print(f'Articles about a group of patients: {int(in_group.sum())} images kept without a case, {int(charts.sum())} charts removed, {len(empty)} articles without images removed.')
+
   def _seed_classifier_checkpoint(self):
 
     '''If captions_and_labels.csv already holds classifier predictions from an earlier run (for example a run made with an
@@ -603,7 +635,7 @@ class MulticareCreator():
     case_images_json = []
 
     for c in self.crd.dataset:
-      case_json.append({'article_id': c['article_id'], 'cases': [{key: value for key, value in case_.items() if key != 'case_image_list'} for case_ in c['cases']]})
+      case_json.append({'article_id': c['article_id'], 'cases': [{key: value for key, value in case_.items() if key != 'case_image_list'} for case_ in c['cases'] if not case_.get('about_group')]})
       metadata_json.append({'article_id': c['article_id'], 'article_metadata': {key: value for key, value in c['article_metadata'].items() if key != 'abstract'}})
       abstract_json.append({'article_id': c['article_id'], 'abstract': c['article_metadata']['abstract']})
       case_images_json.append({'article_id': c['article_id'], 'case_images': [{key: value for key, value in case_.items() if key in ['case_id', 'case_image_list']} for case_ in c['cases']]})
@@ -1477,7 +1509,7 @@ class CaseReportDownloader():
 
     if metadata:
       try:
-        cr = self._get_case_report(pmcid, content = bioc_xml)
+        cr = self._get_case_report(pmcid, content = bioc_xml, mesh_terms = metadata.get('mesh_terms'))
         if cr:
           case_report = cr
         else:
@@ -1487,7 +1519,7 @@ class CaseReportDownloader():
 
       if case_report:
         outcome_json = self._combine_jsons(metadata, case_report)
-        if outcome_json['article_metadata']['case_amount'] == 0:
+        if not outcome_json['cases']:
           status_string = 'empty'
         else:
           self._extract_demographics(outcome_json)
@@ -1505,6 +1537,11 @@ class CaseReportDownloader():
             for l in c['case_image_list']:
               if 'caption_order' in l.keys():
                 l.pop('caption_order')
+            if c.get('about_group'):  # its text is not in the dataset, so the images do not refer to it
+              for l in c['case_image_list']:
+                l['text_references'] = []
+              if not c['case_image_list']:  # no case and no images: nothing to keep
+                status_string = 'empty'
     else:
       status_string = 'er'
     return status_string, outcome_json
@@ -1639,10 +1676,11 @@ class CaseReportDownloader():
 
   ### Methods used to Get the Case Reports
 
-  def _get_case_report(self, article_id, content = None):
+  def _get_case_report(self, article_id, content = None, mesh_terms = None):
 
     '''Method used to get the text from the article content given an article id.
-    content: the article's BioC XML (ascii), if already available; otherwise it is downloaded from the BioC API.'''
+    content: the article's BioC XML (ascii), if already available; otherwise it is downloaded from the BioC API.
+    mesh_terms: the article's MeSH terms, which help to leave out veterinary cases.'''
 
     if content is None:
       url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_xml/{article_id}/ascii"
@@ -1659,13 +1697,17 @@ class CaseReportDownloader():
       article_dict['cases'] = self._get_cases(soup)
       article_dict['cases'] = self._explode_list(article_dict['cases'])
       article_dict['cases'] = self._merge_paragraphs(article_dict['cases'])
-      article_dict['cases'] = self._reduce_noise_by_title(title = article_dict['title'], cases = article_dict['cases'])
-      article_dict['case_amount'] = len(article_dict['cases'])
+      article_dict['cases'] = self._reduce_noise_by_title(title = article_dict['title'], cases = article_dict['cases'], soup = soup)
+      article_dict['cases'] = [c for c in article_dict['cases'] if not about_animal(c, article_dict['title'], mesh_terms)]
       article_dict['caption_dicts'] = [{'tag': caption_soup.parent.find('infon', {'key':'id'}).text,
                                         'caption': caption_soup.parent.find('text').text,
                                         'file': caption_soup.parent.find('infon', {'key': 'file'}).text,
                                         'caption_order': i+1} for i, caption_soup in enumerate(soup.find_all('infon', {'key': 'type'}, string = re.compile(r'fig_')))]
       article_dict['caption_dicts'] = self._merge_captions(article_dict['caption_dicts'])
+      article_dict['about_group'] = False
+      if len(article_dict['cases']) == 1:
+        self._check_single_case(article_dict, soup)
+      article_dict['case_amount'] = 0 if article_dict['about_group'] else len(article_dict['cases'])
       article_dict['caption_dicts'] = self._reduce_caption_noise(cases = article_dict['cases'], caption_dicts = article_dict['caption_dicts'])
       article_dict['license'] = soup.find('infon', {'key': 'license'}).text
       try:
@@ -1804,12 +1846,35 @@ class CaseReportDownloader():
 
     return new_dct_list
 
-  def _reduce_noise_by_title(self, title, cases):
+  def _check_single_case(self, article_dict, soup):
 
-    '''Method used to ignore certain articles by the content of their titles.'''
+    '''Method used when only one case was extracted, because it may not be the case of one patient.
+    - No patient (e.g. an experiment): the case is removed.
+    - Several patients described as a group: 'about_group' is True. The article only keeps its images, without a case.
+    - One patient: the later sections that cite missing figures are added to the case (see case_rules.complete_case).'''
+
+    case_text = article_dict['cases'][0]
+    about = whom_about(case_text)
+    if about == 'no patient':
+      article_dict['cases'] = []
+    elif about == 'several patients':
+      article_dict['about_group'] = True
+    elif not is_systematic_review(article_dict['title']):  # in those, the sections after the case are about the review
+      paragraphs = body_paragraphs(soup)
+      captions = article_dict['caption_dicts']
+      figure_numbers = {c['caption_order'] for c in captions}
+      cited = [n for p in paragraphs for n in self._get_fig_numbers(p['text'])]
+      if cited and max(cited) > len(captions):  # some captions are missing: use the number in the tag, like _assign_images
+        figure_numbers = {int(re.search(r'\d+', c['tag']).group()) for c in captions if re.search(r'\d+', c['tag'])}
+      article_dict['cases'] = [complete_case(case_text, paragraphs, figure_numbers, self._get_fig_numbers)]
+
+  def _reduce_noise_by_title(self, title, cases, soup = None):
+
+    '''Method used to ignore certain articles by the content of their titles.
+    Articles with "review" or "study" in the title are kept if they have a section for the case (e.g. "...: report and literature review").'''
 
     if ('review' in title.lower() or 'study' in title.lower()) and not ('case' in title.lower()):
-      return []
+      return cases_of_review(title, cases, body_headings(soup)) if soup is not None else []
     else:
       return cases
 
@@ -1837,6 +1902,9 @@ class CaseReportDownloader():
     if 'cases' in article_content.keys():
       for i, case_ in enumerate(article_content['cases']):
         cases.append({'case_id': f"{id}_{('0' + str(i+1))[-2:]}", 'case_text': case_.strip()})
+
+    if article_content.get('about_group'):  # one id for now; each image gets its own once the images are cropped and classified
+      cases = [{'case_id': f"{id}_{GROUP_ID}", 'case_text': c['case_text'], 'about_group': True} for c in cases]
 
     caption_dicts = []
     if 'caption_dicts' in article_content.keys():

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.5.0
+
+These rules apply to newly downloaded articles; articles already in the dataset change only if they are extracted again.
+
+### Changed
+- **More complete cases.** In articles with a single case, the later sections (treatment, outcome, pathology...) that cite figures the case does not cite are added to it, up to the first closing section (discussion, conclusion, introduction...). Discussions are never added, and cases whose figures are all cited do not change. When the text is about several patients, sections called results, methods or findings are not added.
+- **Articles about a group of patients** (a single extracted text that describes several patients together) no longer have a case. Their images are kept without a row in `cases.parquet`, except for charts. Each image has its own `patient_id`, such as `PMC123_img01`, because it is not known which images belong to the same patient. In `case_images.parquet` they are under `PMC123_img`.
+- Articles whose only extracted text is not about patients are left out, and so are veterinary cases.
+- Case reports with "review" or "study" in the title ("...: report and literature review") are kept when they have a section for the case and it is about one patient. Systematic and scoping reviews are only kept when they present a case of their own ("Illustrative case", "Case presentation"), and corrections stay out.
+- `MedicalDatasetCreator`: image datasets include the images without a case, unless there is a filter by age, gender or case text. Text, multimodal and case series datasets do not include them.
+- `release_check`: every new image needs a case or an id of image without case, those ids cannot be repeated, and there cannot be charts among them. The summary counts them (`images_without_case`).
+
+### Fixed
+- `lxml`, needed to read the articles, is now installed with the library. Without it, every article ended as an error (Google Colab already includes it).
+
+### Added
+- `multiversity.case_rules`: the rules above, as functions that can be used on their own.
+
 ## 2.4.5
 
 ### Fixed

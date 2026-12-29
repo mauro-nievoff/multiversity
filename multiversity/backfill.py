@@ -784,7 +784,7 @@ class BackfillDownloader:
     with open(path + '.tmp', 'w') as fh:
       json.dump(dataset, fh)
     os.replace(path + '.tmp', path)
-    cases = sum(len(d['cases']) for d in dataset)
+    cases = sum(not c.get('about_group') for d in dataset for c in d['cases'])
     years = Counter(d['article_metadata'].get('year') for d in dataset)
     print(f'{len(dataset):,} new articles with {cases:,} cases written to {path}.')
     return {'articles': len(dataset), 'cases': cases, 'articles_per_year': dict(sorted(years.items()))}
