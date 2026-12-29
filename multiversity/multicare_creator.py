@@ -142,6 +142,8 @@ def _list_pmc_cloud(pmcid):
 
 def _match_pmc_cloud_key(file_name, keys):
   '''Finds the bucket key of a figure. MultiCaRe file names end in ".jpg", which may have been appended to the original name (gr1.webp.jpg -> gr1.webp).'''
+  if file_name.lower() in _IMAGE_EXTENSIONS:  # some articles have figures without a name, just ".jpg": there is nothing to look for
+    return None
   basenames = [(k, k.split('/')[-1]) for k in keys]
   candidates = [file_name]
   if file_name.lower().endswith('.jpg'):
@@ -152,9 +154,12 @@ def _match_pmc_cloud_key(file_name, keys):
         return key
   # Same name with another image extension. Only image extensions are removed, because the name itself can have dots (10.1177_...-fig1.jpg).
   def stem(name):
-    while name.lower().endswith(_IMAGE_EXTENSIONS):
-      name = os.path.splitext(name)[0]
-    return name.lower()
+    name = name.lower()
+    while True:
+      extension = next((e for e in _IMAGE_EXTENSIONS if name.endswith(e)), None)
+      if extension is None:
+        return name
+      name = name[:-len(extension)]  # always shorter, so it ends even if the name is only an extension
   for key, base in basenames:
     if base.lower().endswith(_IMAGE_EXTENSIONS) and stem(base) == stem(file_name):
       return key
