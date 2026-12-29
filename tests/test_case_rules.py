@@ -11,7 +11,7 @@ import pytest
 
 import multiversity.multicare_creator as mcc
 from conftest import image_path, write_image
-from multiversity.case_rules import whom_about
+from multiversity.case_rules import about_animal, whom_about
 from multiversity.multicare_dataset import MedicalDatasetCreator
 from multiversity.release_check import validate
 
@@ -30,10 +30,10 @@ def bioc(title, body, figures=3):
   return f'<?xml version="1.0"?><collection><document><id>123</id>{passages}</document></collection>'.encode()
 
 
-def process(title, body, figures=3):
+def process(title, body, figures=3, mesh=None):
   crd = object.__new__(mcc.CaseReportDownloader)
   crd.license_types = ['CC BY']
-  return crd._process_article('1', {'pmcid': 'PMC123'}, metadata={'pmcid': 'PMC123', 'keywords': [], 'abstract': 'x'}, bioc_xml=bioc(title, body, figures))
+  return crd._process_article('1', {'pmcid': 'PMC123'}, metadata={'pmcid': 'PMC123', 'keywords': [], 'abstract': 'x', 'mesh_terms': mesh}, bioc_xml=bioc(title, body, figures))
 
 
 CASE = [('CASE', 'title_1', 'Case report'), ('CASE', 'paragraph', 'A 45-year-old man presented with pain (Figure 1).')]
@@ -142,12 +142,44 @@ def test_case_report_with_review_in_the_title_is_kept():
 
 
 @pytest.mark.parametrize('title, body', [
-  ('Rare masses: a systematic review', CASE),
+  ('Rare masses: a systematic review', CASE),                                          # "Case report" is not clear enough here
+  ('Rare masses: a review', [('RESULTS', 'title_2', 'VZV Case Reports'), ('CASE', 'paragraph', 'One described a mass in a 17-year-old female.')]),
+  ('Agreement of reports: a study', [('RESULTS', 'title_2', 'Agreement between case report forms and patient reported data'), ('CASE', 'paragraph', 'A 45-year-old man agreed.')]),
+  ('Erratum: rare mass, a review', CASE),
   ('Rare masses: a study', [('METHODS', 'title_1', 'Methods'), ('METHODS', 'paragraph', 'A 45-year-old man took part (Figure 1).')]),
   ('Rare masses: a study', GROUP),
 ])
 def test_other_reviews_and_studies_stay_out(title, body):
   assert process(title, body)[0] == 'empty'
+
+
+@pytest.mark.parametrize('heading', ['2.1. Case Presentation', 'Illustrative Case', 'Case descriptions', '2.1.1. Case A'])
+def test_systematic_review_with_its_own_case_is_kept_without_the_review(heading):
+  body = [('CASE', 'title_1', heading), CASE[1], ('METHODS', 'title_1', 'Search strategy'), ('METHODS', 'paragraph', 'The patient data were searched (Figure 2).')]
+  status, r = process('Rare masses: a systematic review', body)
+  assert status == 'ok' and r['cases'][0]['case_text'] == CASE[1][2] and figures_of(r) == ['f1.jpg']
+
+
+# ---------- Animals ----------
+
+@pytest.mark.parametrize('text, title, mesh, expected', [
+  ('A four-year-old, 39.3 kg, male Labrador retriever was referred.', 'A tumor', None, True),
+  ('A 4-year-old spayed female domestic shorthair cat presented with vomiting. The patient had surgery.', '', None, True),
+  ('The animal had diarrhea and a fever.', 'Granulomatous colitis in a French dog', None, True),
+  ('The patient had diarrhea.', 'Colitis', ['Animals', 'Male'], True),
+  ('A 7-year-old girl was bitten by a dog.', 'Infection from a dog bite in a child', ['Humans', 'Animals', 'Dogs'], False),
+  ('A 60-year-old man who kept cats and horses presented with fever.', 'Fever', ['Animals'], False),
+  ('A 50-year-old male underwent a CAT scan and had a canine tooth removed.', 'A mass', ['Humans'], False),
+  ('A 45-year-old female dog owner presented with fever.', 'Fever', None, False),
+])
+def test_about_animal(text, title, mesh, expected):
+  assert about_animal(text, title, mesh) == expected
+
+
+def test_animal_cases_are_left_out():
+  body = [CASE[0], ('CASE', 'paragraph', 'A 4-year-old male Labrador retriever presented with a mass (Figure 1).')]
+  assert process('A rare mass', body)[0] == 'empty'
+  assert process('A rare mass', [CASE[0], ('CASE', 'paragraph', 'The patient, 4 years old, had a mass (Figure 1). A 4 year old patient.')], mesh=['Animals'])[0] == 'empty'
 
 
 # ---------- Group images after cropping and classification ----------

@@ -123,21 +123,61 @@ def complete_case(case_text, paragraphs, figure_numbers, cited_in):
 
 # ---------- Titles with "review" or "study" ----------
 
-_NOT_CASES = re.compile(r'systematic|scoping|meta-?analy|erratum|corrigendum|retraction|guideline', re.I)
-_CASE_HEADING = re.compile(r'\b(?:case|clinical|patient) (?:reports?|presentations?|descriptions?|illustrations?|history)\b|\bcases? presentat|presentation of (?:the )?case'
-                           r'|illustrative case|^[\W\d.]*(?:the )?cases?[\W\d]*$', re.I)
+_CORRECTION = re.compile(r'erratum|corrigendum|retraction', re.I)
+_SYSTEMATIC = re.compile(r'systematic|scoping|meta-?analy|guideline', re.I)
+# Headings of a section that presents the article's own case ("Case presentation", "Illustrative case", "Case A")
+_OWN_CASE = re.compile(r'\bcases? (?:presentations?|descriptions?|illustrations?|history)\b|presentation of (?:the )?case|illustrative (?:case|patient)'
+                       r'|^[\W\d.]*(?:the |our )?cases?(?:\s+(?:\d+|[a-z]))?[\W\d]*$', re.I)
+# "Case reports" can also be the part of a review about other people's cases, so it is not enough in systematic reviews
+_CASE_REPORT = re.compile(r'^[\W\d.]*(?:clinical )?(?:case|clinical) (?:reports?|summary)[\W\d]*$', re.I)
 
 
-def is_case_report_with_review(title, cases, soup):
-  """True for case reports whose title says "review" or "study" ("...: report and literature review"): they have a section for
-  the case, some case is about one patient, and the title is not that of a systematic review or a correction."""
-  if _NOT_CASES.search(title) or not any(whom_about(c) == 'one patient' for c in cases):
-    return False
+def is_systematic_review(title):
+  return bool(_SYSTEMATIC.search(title))
+
+
+def cases_of_review(title, cases, headings):
+  """The cases to keep from an article with "review" or "study" in the title, which is usually not a case report.
+  They are kept when a section presents the article's own case ("...: report and literature review") and some case is about one
+  patient. Systematic and scoping reviews need a clearer heading ("Case presentation", "Illustrative case"), and only their cases
+  about one patient are kept. Corrections are left out."""
+  one_patient = [c for c in cases if whom_about(c) == 'one patient']
+  if _CORRECTION.search(title) or not one_patient:
+    return []
+  own_case = any(_OWN_CASE.search(h) for h in headings)
+  if is_systematic_review(title):
+    return one_patient if own_case else []
+  return cases if own_case or any(_CASE_REPORT.search(h) for h in headings) else []
+
+
+def body_headings(soup):
+  """The headings of the article body (BioC XML), in order."""
+  found = []
   for passage in soup.find_all('passage'):
     infon = {i.get('key'): i.text for i in passage.find_all('infon', recursive = False)}
     text = passage.find('text', recursive = False)
-    if infon.get('section_type') == 'CASE':
-      return True
-    if text is not None and infon.get('type', '').startswith('title') and infon.get('section_type') != 'ABSTRACT' and _CASE_HEADING.search(text.text):
-      return True
-  return False
+    if text is not None and infon.get('type', '').startswith('title') and infon.get('section_type') not in ('TITLE', 'ABSTRACT', 'FIG', 'TABLE'):
+      found.append(text.text.strip())
+  return found
+
+
+# ---------- Animals ----------
+
+_SPECIES = (r'(?:dogs?|cats?|kittens?|pupp(?:y|ies)|horses?|mares?|geldings?|stallions?|foals?|pon(?:y|ies)|cows?|heifers?|bulls?|cal(?:f|ves)|cattle|ewes?|sheep|lambs?|goats?|pigs?|piglets?|sows?'
+            r'|rabbits?|ferrets?|monkeys?|macaques?|parrots?|cockatoos?|tortoises?|turtles?|snakes?|llamas?|alpacas?|camels?|donkeys?|rats?|mice|mouse|hamsters?|guinea pigs?|elephants?|lions?|tigers?|bears?|rhinoceros|wol(?:f|ves)|fox(?:es)?'
+            r'|retrievers?|terriers?|shepherds?|spaniels?|poodles?|bulldogs?|dachshunds?|rottweilers?|beagles?|collies?|huskys?|huskies|chihuahuas?|shih[ -]tzus?|schnauzers?|mastiffs?|shorthairs?|longhairs?|crossbreeds?)')
+_HUMAN = re.compile(r'\b(?:man|woman|men|women|boy|girl|gentleman|lady|child|children)\b', re.I)
+_NOT_THE_PATIENT = r'(?!\s+(?:bites?|scratch|owners?|lovers?|handlers?|scans?|breeders?|farm|allerg|hair|dander|saliva|riding|model))'
+_ANIMAL_WITH_AGE = re.compile(rf'\b{_NUMBER}[\s-]*{_UNIT}[\s-]*old\b(?:[\s,.\d-]*(?!(?:man|woman|boy|girl|gentleman|lady|child|patient|farmer|son|daughter)\b)[\w-]+(?:\.\d+)?){{0,8}}?[\s,()-]+{_SPECIES}\b{_NOT_THE_PATIENT}', re.I)
+_ANIMAL_TITLE = re.compile(rf'\b(?:in|of|from)\s+(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:[\w-]+\s+){{0,4}}?{_SPECIES}\b{_NOT_THE_PATIENT}|\bin (?:dogs|cats|horses|cattle)\b', re.I)
+
+
+def about_animal(case_text, title = '', mesh_terms = None):
+  """True for veterinary cases. The case introduces an animal with its age ("a 4-year-old male Labrador retriever"), or it mentions no
+  man, woman or child and the title ("... in a dog") or the MeSH terms (Animals, without Humans) say that it is about an animal."""
+  if _ANIMAL_WITH_AGE.search(case_text[:600]):
+    return True
+  if _HUMAN.search(case_text):
+    return False
+  terms = {t.split(' / ')[0] for t in mesh_terms or []}
+  return bool(_ANIMAL_TITLE.search(title)) or ('Animals' in terms and 'Humans' not in terms)

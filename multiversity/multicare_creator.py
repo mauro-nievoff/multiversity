@@ -24,7 +24,7 @@ from collections import Counter
 import sys
 import pyarrow as pa
 from multiversity import _pubmed
-from multiversity.case_rules import GROUP_ID, body_paragraphs, complete_case, is_case_report_with_review, whom_about
+from multiversity.case_rules import GROUP_ID, about_animal, body_headings, body_paragraphs, cases_of_review, complete_case, is_systematic_review, whom_about
 from multiversity._http import HEADERS
 import pyarrow.parquet as pq
 import cv2
@@ -1509,7 +1509,7 @@ class CaseReportDownloader():
 
     if metadata:
       try:
-        cr = self._get_case_report(pmcid, content = bioc_xml)
+        cr = self._get_case_report(pmcid, content = bioc_xml, mesh_terms = metadata.get('mesh_terms'))
         if cr:
           case_report = cr
         else:
@@ -1676,10 +1676,11 @@ class CaseReportDownloader():
 
   ### Methods used to Get the Case Reports
 
-  def _get_case_report(self, article_id, content = None):
+  def _get_case_report(self, article_id, content = None, mesh_terms = None):
 
     '''Method used to get the text from the article content given an article id.
-    content: the article's BioC XML (ascii), if already available; otherwise it is downloaded from the BioC API.'''
+    content: the article's BioC XML (ascii), if already available; otherwise it is downloaded from the BioC API.
+    mesh_terms: the article's MeSH terms, which help to leave out veterinary cases.'''
 
     if content is None:
       url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_xml/{article_id}/ascii"
@@ -1697,6 +1698,7 @@ class CaseReportDownloader():
       article_dict['cases'] = self._explode_list(article_dict['cases'])
       article_dict['cases'] = self._merge_paragraphs(article_dict['cases'])
       article_dict['cases'] = self._reduce_noise_by_title(title = article_dict['title'], cases = article_dict['cases'], soup = soup)
+      article_dict['cases'] = [c for c in article_dict['cases'] if not about_animal(c, article_dict['title'], mesh_terms)]
       article_dict['caption_dicts'] = [{'tag': caption_soup.parent.find('infon', {'key':'id'}).text,
                                         'caption': caption_soup.parent.find('text').text,
                                         'file': caption_soup.parent.find('infon', {'key': 'file'}).text,
@@ -1857,7 +1859,7 @@ class CaseReportDownloader():
       article_dict['cases'] = []
     elif about == 'several patients':
       article_dict['about_group'] = True
-    else:
+    elif not is_systematic_review(article_dict['title']):  # in those, the sections after the case are about the review
       paragraphs = body_paragraphs(soup)
       captions = article_dict['caption_dicts']
       figure_numbers = {c['caption_order'] for c in captions}
@@ -1872,7 +1874,7 @@ class CaseReportDownloader():
     Articles with "review" or "study" in the title are kept if they have a section for the case (e.g. "...: report and literature review").'''
 
     if ('review' in title.lower() or 'study' in title.lower()) and not ('case' in title.lower()):
-      return cases if soup is not None and is_case_report_with_review(title, cases, soup) else []
+      return cases_of_review(title, cases, body_headings(soup)) if soup is not None else []
     else:
       return cases
 
