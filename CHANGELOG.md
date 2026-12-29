@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.5
+
+### Fixed
+- Figures whose file name has an extra dot (for example `10.1177_03000605231153767-fig1.jpg`, used by SAGE journals) were never saved: the part after the first dot was taken as the extension. They are now downloaded, split and saved like the rest. 28,813 figures added in v3.2 have such names, and most of them were lost. Names with a single dot do not change.
+- When a figure is in the PMC bucket with another image extension, names with a dot could match a different figure of the same article.
+
 ## 2.4.4
 
 ### Changed
