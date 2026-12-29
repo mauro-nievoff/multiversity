@@ -101,8 +101,12 @@ def metadata_fields(path):
     return get('year'), get('license')
 
 
-def validate(previous, new, allowed_licenses):
+def validate(previous, new, allowed_licenses, changes=None):
+    """changes: the changes.json of ReExtraction.merge, when the new version also changes published articles. The checks then
+    accept those changes and no others."""
     r = Report()
+    changes = changes or {}
+    may_go, may_change, files_gone = (set(changes.get(k, [])) for k in ('removed_articles', 'changed_articles', 'removed_files'))
 
     # 1. Same files as the previous version
     for f in FLAT_FILES:
@@ -123,8 +127,10 @@ def validate(previous, new, allowed_licenses):
         dupes = [k for k, v in Counter(ids_new).items() if v > 1]
         r.expect(not dupes, f'{name}.parquet has one row per article',
                  f'{len(dupes)} duplicated article_ids, e.g. {dupes[:3]}' if dupes else f'{len(ids_new):,} articles')
-        lost = set(ids_old) - set(ids_new)
+        lost = set(ids_old) - set(ids_new) - may_go
         r.expect(not lost, f'{name}.parquet keeps every previous article', f'{len(lost)} missing, e.g. {list(lost)[:3]}' if lost else '')
+        if changes:
+            r.expect(not may_go & set(ids_new), f'{name}.parquet leaves out the removed articles')
         if name == 'metadata':
             new_articles = set(ids_new)
             added = len(set(ids_new) - set(ids_old))
@@ -143,11 +149,24 @@ def validate(previous, new, allowed_licenses):
             d = new_df[col].duplicated().sum()
             r.expect(d == 0, f'{col} is unique', f'{d} duplicates' if d else '')
     shared = [c for c in KEY_COLUMNS if c in old_df and c in new_df]
-    head = new_df.iloc[:len(old_df)][shared].reset_index(drop=True)
-    changed = (head.astype(str) != old_df[shared].astype(str)).any(axis=1).sum() if len(new_df) >= len(old_df) else len(old_df)
+    if changes:
+        expected = old_df[~old_df['file'].isin(files_gone)].reset_index(drop=True)
+        r.expect(not files_gone & set(new_df['file']), 'the removed images are not listed')
+    else:
+        expected = old_df
+    head = new_df.iloc[:len(expected)][shared].reset_index(drop=True)
+    if len(new_df) >= len(expected):
+        differs = head.astype(str) != expected[shared].astype(str)
+        allowed = expected['patient_id'].str.split('_').str[0].isin(may_change)
+        for col in ('patient_id', 'main_image'):  # only these change, and only in the changed articles
+            if col in differs:
+                differs.loc[allowed, col] = False
+        changed = differs.any(axis=1).sum()
+    else:
+        changed = len(expected)
     r.expect(changed == 0, 'previous rows keep their file_id, file, caption and patient',
-             f'{changed:,} previous rows changed' if changed else f'{len(old_df):,} previous rows unchanged')
-    r.ok('new images added', f'{len(new_df) - len(old_df):,} (total {len(new_df):,})')
+             f'{changed:,} previous rows changed' if changed else f'{len(expected):,} previous rows' + (' (only the ids of the changed articles are different)' if changes else ' unchanged'))
+    r.ok('new images added', f"{len(set(new_df['file']) - set(old_df['file'])):,} (total {len(new_df):,})")
     for col in LIST_COLUMNS:
         if col in new_df:
             bad = []
@@ -173,7 +192,7 @@ def validate(previous, new, allowed_licenses):
         # Images without a case (PMC123_img01) come from articles about a group of patients: one id per image, never in cases.parquet
         case_ids = {c['case_id'] for cs in pq.read_table(os.path.join(new, 'cases.parquet'), columns=['cases']).column('cases').to_pylist() for c in cs or []}
         no_case = new_df['patient_id'].str.contains(IMAGE_WITHOUT_CASE)
-        added = ~new_df['file'].isin(set(old_df['file']))
+        added = ~new_df['file'].isin(set(old_df['file'])) | new_df['patient_id'].str.split('_').str[0].isin(may_change)
         lost = set(new_df.loc[added & ~no_case, 'patient_id']) - case_ids
         r.expect(not lost, 'every new image has a case, or an id of image without case', f'{len(lost)} without, e.g. {sorted(lost)[:3]}' if lost else '')
         repeated = new_df.loc[no_case, 'patient_id'].duplicated().sum()
@@ -219,13 +238,14 @@ def validate(previous, new, allowed_licenses):
     r.summary = {
         'articles': len(new_articles or []), 'articles_added': len((new_articles or set()) - old_articles),
         'patients': n_cases, 'patients_added': n_cases - n_old_cases,
-        'images': len(new_df), 'images_added': len(new_df) - len(old_df),
+        'images': len(new_df), 'images_added': len(added_files), 'images_removed': len(set(old_df['file']) - set(new_df['file'])), 'articles_removed': len(old_articles - (new_articles or set())),
         'images_without_case': int(new_df['patient_id'].str.contains(IMAGE_WITHOUT_CASE).sum()) if 'patient_id' in new_df else 0,
         'year_range': [years[0], years[-1]] if years else None,
         'articles_per_year_last_5': {str(k): v for k, v in sorted(Counter(years).items())[-5:]},
         'images_by_license': {str(k): int(v) for k, v in new_df['license'].value_counts().items()} if 'license' in new_df else {},
         'images_by_type': {str(k): int(v) for k, v in new_df['image_type'].value_counts().items()} if 'image_type' in new_df else {},
         'new_images_per_zip': dict(sorted(by_zip.items())),
+        'changed_zips': sorted(set(by_zip) | {str(f)[:4] for f in set(old_df['file']) - set(new_df['file'])}),
     }
     print('\nSummary for the release notes:')
     for key, value in r.summary.items():
@@ -305,6 +325,7 @@ def main():
     v.add_argument('--new', required=True)
     v.add_argument('--licenses', nargs='+', default=['CC BY', 'CC BY-NC-SA', 'CC BY-NC', 'CC0'])
     v.add_argument('--summary-json', default='', help='also write the checks and the summary to this JSON file')
+    v.add_argument('--changes', default='', help='changes.json, when published articles were changed (multiversity.reextract)')
     p = sub.add_parser('package')
     p.add_argument('--new', required=True)
     p.add_argument('--out', required=True)
@@ -312,12 +333,12 @@ def main():
                    help='delete each PMCn image folder once its zip is written (needs room for one zip at a time)')
     a = ap.parse_args()
     if a.cmd == 'validate':
-        report = validate(a.previous, a.new, a.licenses)
+        import json
+        report = validate(a.previous, a.new, a.licenses, json.load(open(a.changes)) if a.changes else None)
         n_fail = sum(s == 'FAIL' for s, _, _ in report.rows)
         n_warn = sum(s == 'WARN' for s, _, _ in report.rows)
         print(f'\n{n_fail} failed, {n_warn} warnings.')
         if a.summary_json:
-            import json
             with open(a.summary_json, 'w') as fh:
                 json.dump({'failed': n_fail, 'warnings': n_warn, 'checks': [{'status': st, 'check': c, 'detail': str(d)} for st, c, d in report.rows],
                            'summary': report.summary}, fh, indent=2, default=str)
