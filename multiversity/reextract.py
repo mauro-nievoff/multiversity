@@ -23,9 +23,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from multiversity.backfill import BackfillDownloader, _PartWriter, _read_jsonl
-from multiversity.case_rules import GROUP_ID, about_animal, whom_about
+from multiversity.case_rules import GROUP_ID, animal_cases, whom_about
 
 PARQUETS = ('abstracts', 'metadata', 'case_images', 'cases')
+PLAN_VERSION = 2   # a plan made with older rules is made again (the articles marked to stay are kept)
 KEEP_COLUMN = 'Keep as it is? (yes)'
 _LINK = 'https://pmc.ncbi.nlm.nih.gov/articles/'
 
@@ -84,7 +85,10 @@ class ReExtraction:
     and the list of articles whose case may be incomplete."""
     path = self._path('plan.json')
     if os.path.exists(path):
-      return json.load(open(path))
+      plan = json.load(open(path))
+      if plan.get('version', 1) == PLAN_VERSION:
+        return plan
+      print('The rules changed since the last time: applying them again.')
     images = self._previous_images()
     pmcids = images['patient_id'].map(_pmcid)
     not_charts = pmcids[images['image_type'] != 'chart'].value_counts().to_dict()
@@ -100,7 +104,7 @@ class ReExtraction:
     for row in _rows(self.previous, 'cases'):
       article, cases = row['article_id'], row['cases'] or []
       title, mesh = info.get(article, ('', []))
-      animals = [c['case_id'] for c in cases if about_animal(c['case_text'] or '', title, mesh)]
+      animals = [c['case_id'] for c, animal in zip(cases, animal_cases([c['case_text'] or '' for c in cases], title, mesh)) if animal]
       action = lost = None
       if animals:
         action, lost = ('animal', total.get(article, 0)) if len(animals) == len(cases) else ('some animal cases', sum(per_case.get(c, 0) for c in animals))
@@ -118,9 +122,12 @@ class ReExtraction:
             action, lost = 'group of patients, without images', total.get(article, 0)
       if action:
         removed.append({'article': f'{_LINK}{article}/', 'title': title, 'reason': action, 'images removed': lost, 'text': (cases[0]['case_text'] or '')[:500], KEEP_COLUMN: ''})
-    if not os.path.exists(self._path('removed_articles.csv')):  # never overwrite the marks
-      pd.DataFrame(removed, columns=['article', 'title', 'reason', 'images removed', 'text', KEEP_COLUMN]).sort_values(['reason', 'images removed'], ascending=[True, False]).to_csv(self._path('removed_articles.csv'), index=False)
-    plan = {'changes': changes, 'single': single}
+    marked = self.kept_by_hand()  # never lose the marks
+    for r in removed:
+      if r['article'].split('/')[-2] in marked:
+        r[KEEP_COLUMN] = 'yes'
+    pd.DataFrame(removed, columns=['article', 'title', 'reason', 'images removed', 'text', KEEP_COLUMN]).sort_values(['reason', 'images removed'], ascending=[True, False]).to_csv(self._path('removed_articles.csv'), index=False)
+    plan = {'version': PLAN_VERSION, 'changes': changes, 'single': single}
     _write_json(path, plan)
     print('Changes from the published texts: ' + ', '.join(f'{k} {v:,}' for k, v in Counter(c['action'] for c in changes.values()).most_common()))
     print(f'Articles with the case of one patient, which may be incomplete: {len(single):,}')

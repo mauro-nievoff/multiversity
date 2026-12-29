@@ -178,4 +178,8 @@ def test_new_version_passes_the_release_checks(result):
 def test_every_step_can_run_again(result, published, backfill):
   again = reextract.ReExtraction('a@b.c', 'key', result['work'], published, backfill)
   again.plan(), again.get_texts(), again.decide()
-  assert again.kept_by_hand() == {'PMC2000001'}   # the marks are not overwritten
+  assert again.kept_by_hand() == {'PMC2000001'}
+  plan = json.load(open(f"{result['work']}/plan.json"))
+  json.dump(dict(plan, version=1, changes={}), open(f"{result['work']}/plan.json", 'w'))
+  assert again.plan()['changes'] == plan['changes']             # a plan made with older rules is made again...
+  assert again.kept_by_hand() == {'PMC2000001'}                 # ...and the marks are not lost

@@ -12,7 +12,7 @@ import pytest
 
 import multiversity.multicare_creator as mcc
 from conftest import image_path, write_image
-from multiversity.case_rules import about_animal, whom_about
+from multiversity.case_rules import about_animal, animal_cases, whom_about
 from multiversity.multicare_dataset import MedicalDatasetCreator
 from multiversity.release_check import validate
 
@@ -188,6 +188,15 @@ def test_systematic_review_with_its_own_case_is_kept_without_the_review(heading)
 ])
 def test_about_animal(text, title, mesh, expected):
   assert about_animal(text, title, mesh) == expected
+
+
+def test_all_the_animals_of_an_article_are_found():
+  dog, other = 'A 5-year-old female Dachshund was presented with weight loss.', 'A 7-year-old neutered male was presented. The patient was euthanized.'
+  owner = 'A 45-year-old woman, the owner of the dog, had the same lesions.'
+  assert animal_cases([dog, other]) == [True, True]              # the second one does not name the species
+  assert animal_cases([dog, owner]) == [True, False]             # the same infection in a dog and its owner
+  assert animal_cases([dog, other], '', ['Animals', 'Humans']) == [True, False]
+  assert animal_cases([other, owner]) == [False, False]
 
 
 def test_rules_are_fast_on_long_and_strange_texts():
