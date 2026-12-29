@@ -177,11 +177,14 @@ _ANIMAL_TITLE = re.compile(rf'\b(?:in|of|from)\s+(?:an?|one|two|three|four|five|
 
 
 def about_animal(case_text, title = '', mesh_terms = None):
-  """True for veterinary cases. The case introduces an animal with its age ("a 4-year-old male Labrador retriever"), or it mentions no
-  man, woman or child and the title ("... in a dog") or the MeSH terms (Animals, without Humans) say that it is about an animal."""
-  if _ANIMAL_WITH_AGE.search(case_text[:600]):
+  """True for veterinary cases. PubMed's MeSH terms come first: with Humans and without Animals, it is never an animal.
+  Otherwise, it is an animal if the start of the case introduces it with its age ("a 4-year-old male Labrador retriever"), or if no
+  man, woman or child is mentioned and the title ("... in a dog") or the MeSH terms (Animals, without Humans) say so."""
+  terms = {t.split(' / ')[0] for t in mesh_terms or []}
+  if 'Humans' in terms and 'Animals' not in terms:
+    return False
+  if _ANIMAL_WITH_AGE.search(case_text[:300]):
     return True
   if _HUMAN.search(case_text):
     return False
-  terms = {t.split(' / ')[0] for t in mesh_terms or []}
   return bool(_ANIMAL_TITLE.search(title)) or ('Animals' in terms and 'Humans' not in terms)

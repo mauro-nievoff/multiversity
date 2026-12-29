@@ -179,6 +179,7 @@ def test_systematic_review_with_its_own_case_is_kept_without_the_review(heading)
   ('A 60-year-old man who kept cats and horses presented with fever.', 'Fever', ['Animals'], False),
   ('A 50-year-old male underwent a CAT scan and had a canine tooth removed.', 'A mass', ['Humans'], False),
   ('A 38-year-old female presented with right foot, ankle, and calf pain.', 'A marathon runner', None, False),
+  ('A 4-year-old mixed cat presented.', 'In a cat', ['Humans', 'Male'], False),   # MeSH terms come first
   ('A 50-year-old female was unable to bear weight and had a rat bite.', '', None, False),
   ('A 60-year-old female shepherd presented with fever.', '', None, False),
   ('A 10-year-old male neutered Cavalier King Charles spaniel and poodle mix was referred.', '', None, True),
