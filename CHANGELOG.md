@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.5
+
+### Changed
+- Multimodal subsets only include cases with images, and their articles (before, cases without images were included too).
+- When `max_images` limits a multimodal or case series subset, whole cases are picked at random, each with all its images, and only those cases and their articles are included. Before, the images were picked one by one and every case that matched the filters stayed in the subset (e.g. 34,252 cases with 20 images), so a case could lose images that its text cites. The subset can now have a few images less than `max_images`. Image subsets still pick single images.
+
 ## 2.6.4
 
 ### Fixed

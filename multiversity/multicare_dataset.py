@@ -186,11 +186,12 @@ class MedicalDatasetCreator():
     - dataset_type (str): Required type of dataset. It can be either 'text', 'image', 'multimodal' or 'case_series'. All the dataset types will include a readme.txt, an article_metadata.json and a reference_list.json (with citation information from case report articles).
       - text: The dataset contains a csv file with case_id, pmcid, case_text, age and gender of the patient.
       - image: The dataset contains a folder with images, and a json file with file_id, file_path, labels, caption, main_image_link (from PMC), case_id, license, split_during_preprocessing (True if the raw image included more than one sub images). It also includes images without a clinical case, from articles that describe a group of patients: each one has its own case_id, like PMC123_img01, which does not identify a patient.
-      - multimodal: The dataset contains a combination of the files frmo text and image datasets.
+      - multimodal: The dataset contains a combination of the files from text and image datasets: only cases with images, and their articles.
       - case_series: The dataset contains a folder with images (there is one folder per patient), and a csv file with cases including case_id, pmcid, case_text, age, gender, link to the case report article, amount_of_images for the specific case, and image_folder.
     - image_token (str): the token used to replace figure references mentioned in case text (e.g. if it is set to <image_token>, 'there is a mass in Figure 1' will become 'there is a mass in <image_token>'). If None (default value), the corresponding image file name is used as an image token.
     - label_filter_column (str): label column used for filters, the possible values are 'gt_labels_for_semisupervised_classification', 'ml_labels_for_supervised_classification', or 'both' (by default).
-    - max_images (int or None): most images in an image, multimodal or case_series subset (200 by default). When more images match the filters, this many are picked at random (always the same ones for the same filters). Use None to include all of them.
+    - max_images (int or None): most images in an image, multimodal or case_series subset (200 by default). When more images match the filters, they are picked at random (always the same ones for the same filters). Use None to include all of them.
+      In multimodal and case_series subsets, whole cases are picked (each with all its images), and only those cases and their articles are included, so there can be a few images less than max_images.
 
     Before creating any filter, you can check the parameters with possible values: year_list, license_list, keyword_list, mesh_term_list, age_list, gender_list and image_label_list.
     For example, you can get all the possible keywords present in the whole dataset by using the code below.
@@ -349,7 +350,8 @@ class MedicalDatasetCreator():
     self.filtered_image_metadata_df['file_path'] = self.filtered_image_metadata_df['file'].apply(lambda x: f"{self.directory}/{self.dataset_name}/images/{x[:4]}/{x[:5]}/{x}")
 
     ### After applying the filters, the resulting id lists are harmonized (e.g. if all the cases from an article were filtered out, then that article is not included in the dataset even if it had not been filtered out by article filters)
-    if self.dataset_type in ['text', 'case_series']:
+    ### Text, multimodal and case series subsets only keep cases with images
+    if self.dataset_type in ['text', 'multimodal', 'case_series']:
       common_pmcids = set([m['pmcid'] for m in self.filtered_metadata]) & set([c['case_id'].split('_')[0] for c in self.filtered_cases]) & set(list(self.filtered_image_metadata_df['patient_id'].apply(lambda x: x.split('_')[0])))
       common_cases = set([c['case_id'] for c in self.filtered_cases]) & set(list(self.filtered_image_metadata_df['patient_id']))
     else:
@@ -372,9 +374,14 @@ class MedicalDatasetCreator():
       self.filtered_image_metadata_df = self.filtered_image_metadata_df[keep].reset_index(drop = True)
       if max_images is not None and len(self.filtered_image_metadata_df) > max_images:
         self.matching_images = len(self.filtered_image_metadata_df)
-        self.filtered_image_metadata_df = self.filtered_image_metadata_df.sample(n = max_images, random_state = 0).sort_index().reset_index(drop = True)
-        if self.dataset_type == 'case_series':  # a case series keeps only the cases whose images were picked
-          common_cases = common_cases & set(self.filtered_image_metadata_df['patient_id'])
+        if self.dataset_type == 'image':
+          self.filtered_image_metadata_df = self.filtered_image_metadata_df.sample(n = max_images, random_state = 0).sort_index().reset_index(drop = True)
+        else:
+          ### Multimodal and case series subsets pick whole cases (with all their images), so that no case loses images that its text cites.
+          ### The subset then has only the cases and articles of the picked images.
+          picked_cases = self._pick_whole_cases(self.filtered_image_metadata_df['patient_id'], max_images)
+          self.filtered_image_metadata_df = self.filtered_image_metadata_df[self.filtered_image_metadata_df['patient_id'].isin(picked_cases)].reset_index(drop = True)
+          common_cases = common_cases & picked_cases
           common_pmcids = common_pmcids & set(c.split('_')[0] for c in common_cases)
 
     ### Metadata is split into case_report_citations.json and article_metadata.json
@@ -465,8 +472,24 @@ Dataset Information:
       parts.append(f"{n_images:,} images")
     print(f"✅ Subset '{self.dataset_name}' ({self.dataset_type}) is ready in {self.directory}/{self.dataset_name}: " + ' · '.join(parts) + '.')
     if self.matching_images and not getattr(self, '_cap_hint_shown', False):  # images were already local, so the fetch message did not explain the cap
-      print(f"ℹ️  {self.matching_images:,} images matched your filters; {n_images:,} were included, picked at random (max_images={n_images}).\n"
+      print(f"ℹ️  {self.matching_images:,} images matched your filters; {n_images:,} were included, picked at random.\n"
             f"    To include all of them, run create_dataset again with max_images=None.")
+
+  @staticmethod
+  def _pick_whole_cases(case_ids, max_images):
+    '''Cases picked at random (fixed seed) with all their images, up to max_images images in total.
+    Cases that would go over the limit are skipped; if no case fits, the case with fewest images is picked.'''
+    counts = pd.Series(case_ids).value_counts().sort_index()
+    picked, total = set(), 0
+    for case_id, n in counts.sample(frac = 1, random_state = 0).items():
+      if total + n <= max_images:
+        picked.add(case_id)
+        total += n
+        if total == max_images:
+          break
+    if not picked:
+      picked = {counts.idxmin()}
+    return picked
 
   def _get_term_matches(self, article_dict, filter_dict):
     '''True if an article's keywords or MeSH terms pass a filter.
