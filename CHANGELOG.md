@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.4
+
+### Fixed
+- Filters by `keywords` or `mesh_terms` no longer fail with `NameError: dct`.
+- With `'operator': 'any'`, articles without any of the terms are now left out (before, every article was kept).
+- With `'operator': 'all'` and `'partial_match'`, every term must be found (before, only the last one counted).
+- Caption filters with `'operator': 'all'` (the default) no longer fail with `NameError: caption_substrings`, and images without a caption no longer break caption filters.
+- Gender filters no longer fail on cases without a gender.
+
 ## 2.6.3
 
 ### Fixed
