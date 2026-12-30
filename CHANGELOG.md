@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.6
+
+### Fixed
+- Updates no longer skip the newest articles when the previous version has articles dated in a future year (v3.3 has some from 2027): years after the current one don't count when choosing the first year to search.
+
+### Changed
+- `notebooks/update_multicare_dataset.ipynb` builds v3.4 from v3.3 (record 25798369), with a new run name. Its Zenodo step can resume a draft (`ZENODO_DRAFT_ID`), sets the storage (`ZENODO_QUOTA_GB`), uploads PMC1.zip last, and works after a restart (summary and files read from Drive).
+
 ## 2.6.5
 
 ### Changed

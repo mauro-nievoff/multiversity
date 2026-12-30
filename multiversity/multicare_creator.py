@@ -343,6 +343,16 @@ def classify_image_chunks(chunks_dir, checkpoint_path, work_dir = 'classify_work
   return len(done)
 
 
+def _search_start_year(year_list, negative_year_correction, current_year = None):
+  '''First year to search in an update: the latest publication year in the previous version, plus the correction.
+  Years after the current one (articles whose publication date is in the future, e.g. 2027 in December 2026) do not count,
+  so that the update does not skip the newest articles of the current year.'''
+  current_year = current_year or datetime.now().year
+  years = [int(y) for y in year_list if str(y).strip().lstrip('-').isdigit()]
+  latest = min(max(years), current_year) if years else current_year
+  return str(latest + negative_year_correction)
+
+
 class MulticareCreator():
 
   def __init__(self, email, annotated_ngram_path = '', input_owl_path = '', api_key = '', outcome_directory = 'MultiCaRe', license_types = ['CC BY', 'CC BY-NC-SA', 'CC BY-NC', 'CC0'], delete_previous_data = False, multiplex_format = False,
@@ -1147,7 +1157,7 @@ class MulticareCreator():
     self.mdc = MedicalDatasetCreator(directory = self.main_folder, master_dataset_path = self.previous_version_directory, images = 'all')  # the update copies every previous image
 
     self.pmcid_list = list(self.mdc.full_metadata['article_id'])
-    self.start_year = str(int(sorted(self.mdc.year_list)[-1]) + negative_year_correction)
+    self.start_year = _search_start_year(self.mdc.year_list, negative_year_correction)
     self.mdc = None  # only its article ids and years are needed; the rest of the previous version is read from its files later
     _release_memory('after reading the previous version')
     self.end_year = str(int(datetime.now().date().strftime("%Y")) + 1)

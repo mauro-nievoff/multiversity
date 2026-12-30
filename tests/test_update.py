@@ -183,3 +183,13 @@ def test_missing_previous_image_stops_the_run(tmp_path, previous_version):
   mc.download_dataset = fake_download(mc)
   with pytest.raises(FileNotFoundError, match='were not found'):
     mc.update_dataset(previous_version_directory=previous_version)
+
+
+@pytest.mark.parametrize('years, correction, expected', [
+  ([2024, 2025], -1, '2024'),
+  ([2025, 2026, 2027], 0, '2026'),        # a 2027 article in 2026 does not move the start to 2027
+  ([2025, 2026, 2027], -1, '2025'),
+  (['2026', '2027'], 0, '2026'),          # years as strings
+])
+def test_search_start_year_ignores_future_years(years, correction, expected):
+  assert mcc._search_start_year(years, correction, current_year=2026) == expected
