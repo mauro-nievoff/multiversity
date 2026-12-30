@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.7.0
+
+### Added
+- `multiversity.videos`: videos from the supplementary material of the case reports. `VideoCollector` finds them in PMC's open-access bucket (file list and article XML), links each one to a case (cited in that case's text, by number, as in "Supplementary Videos 1, 2", or the article's only case), reads 5 frames per video from its URL with ffmpeg (the video is downloaded only if that fails), classifies them with the MultiCaRe classifier, and writes `videos.parquet` and `sample_video_frames.zip` (one webp frame per video). Videos with any frame classified as a medical photograph are left out (they may show the patient's face). Radiology videos get one of ct, mri, nuclear_medicine, tractography, ultrasound or x_ray. Every step is resumable.
+- `notebooks/add_videos.ipynb`: runs it in Colab, with a test on a random sample first.
+
 ## 2.6.7
 
 ### Fixed
