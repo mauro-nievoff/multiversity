@@ -273,7 +273,7 @@ class MedicalDatasetCreator():
       elif dct['field'] == 'gender':
         relevant_gender_list = [g.lower() for g in dct['string_list']]
         for case_ in self.filtered_cases:
-          if case_['gender'].lower() in relevant_gender_list:
+          if (case_['gender'] or '').lower() in relevant_gender_list:
             included_data.append(case_)
       elif dct['field'] == 'case_strings':
         if 'operator' not in dct.keys():
@@ -323,15 +323,15 @@ class MedicalDatasetCreator():
       if dct['field'] == 'caption':
         if logical_operator == 'any':
           pattern = '|'.join(dct['string_list'])
-          self.filtered_image_metadata_df = self.filtered_image_metadata_df[self.filtered_image_metadata_df['caption'].str.contains(pattern, case=matching_case, regex=True)]
+          self.filtered_image_metadata_df = self.filtered_image_metadata_df[self.filtered_image_metadata_df['caption'].str.contains(pattern, case=matching_case, regex=True, na=False)]
 
         elif logical_operator == 'none':
           pattern = '|'.join(dct['string_list'])
-          self.filtered_image_metadata_df = self.filtered_image_metadata_df[~self.filtered_image_metadata_df['caption'].str.contains(pattern, case=matching_case, regex=True)]
+          self.filtered_image_metadata_df = self.filtered_image_metadata_df[~self.filtered_image_metadata_df['caption'].str.contains(pattern, case=matching_case, regex=True, na=False)]
 
         elif logical_operator == 'all':
-          for substring in caption_substrings['substrings']:
-            self.filtered_image_metadata_df = self.filtered_image_metadata_df[self.filtered_image_metadata_df['caption'].str.contains(substring, case=matching_case, regex=True)]
+          for substring in dct['string_list']:
+            self.filtered_image_metadata_df = self.filtered_image_metadata_df[self.filtered_image_metadata_df['caption'].str.contains(substring, case=matching_case, regex=True, na=False)]
 
       elif dct['field'] == 'label':
 
@@ -469,63 +469,32 @@ Dataset Information:
             f"    To include all of them, run create_dataset again with max_images=None.")
 
   def _get_term_matches(self, article_dict, filter_dict):
-    '''This method is used to use match keywords or mesh terms to the string lists from the corresponding filters.'''
+    '''True if an article's keywords or MeSH terms pass a filter.
+    'all': every string is found; 'any': at least one is found; 'none': none is found.
+    'full_match' compares whole terms and 'partial_match' looks for the string inside each term (both ignore case).'''
 
-    if 'match_type' in dct.keys():
-      match_type = dct['match_type']
-    else:
-      match_type = 'full_match'
+    match_type = filter_dict.get('match_type', 'full_match')
+    if match_type not in ('full_match', 'partial_match'):
+      raise ValueError("'match_type' should be 'full_match' or 'partial_match'.")
+    logical_operator = filter_dict.get('operator', 'all')
+    if logical_operator not in ('all', 'any', 'none'):
+      raise ValueError("'operator' should be 'all', 'any' or 'none'.")
 
-    if 'operator' in dct.keys():
-      logical_operator = filter_dict['operator']
-    else:
-      logical_operator = 'all'
+    raw_terms = article_dict.get(filter_dict['field'])
+    terms = [] if raw_terms is None else [str(t).lower() for t in raw_terms]
 
-    article_inclusion = True
-    if article_dict[filter_dict['field']] is None:
-      terms = []
-    else:
-      terms = [t.lower() for t in article_dict[filter_dict['field']]]
+    def is_found(string):
+      string = string.lower()
+      if match_type == 'full_match':
+        return string in terms
+      return any(string in term for term in terms)
+
+    found = [is_found(string) for string in filter_dict['string_list']]
     if logical_operator == 'all':
-      for string in filter_dict['string_list']:
-        if match_type == 'full_match':
-          if string.lower() not in terms:
-            article_inclusion = False
-            break
-        elif match_type == 'partial_match':
-          if terms == []:
-            article_inclusion = False
-            break
-          else:
-            article_inclusion = False
-            for term in terms:
-              if (string.lower() in term):
-                article_inclusion = True
-                break
-    elif logical_operator == 'any':
-      for string in filter_dict['string_list']:
-        if terms == []:
-          article_inclusion = False
-          break
-        elif match_type == 'full_match':
-          if string.lower() in terms:
-            break
-        elif match_type == 'partial_match':
-          for term in terms:
-            if string.lower() in term:
-              break
-    elif logical_operator == 'none':
-      for string in filter_dict['string_list']:
-        if match_type == 'full_match':
-          if string.lower() in terms:
-            article_inclusion = False
-            break
-        elif match_type == 'partial_match':
-          for term in terms:
-            if string.lower() in term:
-              article_inclusion = False
-              break
-    return article_inclusion
+      return all(found)
+    if logical_operator == 'any':
+      return any(found)
+    return not any(found)
 
   def _get_image_token_dicts(self, input_data):
     '''This method is used to turn image references into replacement dictionaries.'''
