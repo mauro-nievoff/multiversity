@@ -1601,7 +1601,7 @@ class CaseReportDownloader():
     '''This method is used to get the list of PMIDs returned by PubMed when querying using the search string.
     As there is a limitation in the API (max 10k results per query), the whole search is divided into multiple searches by splitting the temporal range.
     The full temporal range is first divided into years. If that year contains more than 10k articles, then it is divided into months. Those months are also eventually divided into days.
-    Days cannot be split, so if a day contains more than 10k resuts, all the results after the 10kth are lost. This happens in a few dates (January 1st only in specific years).'''
+    A day with more than 10k results (January 1st in some years, the date PubMed gives articles dated only by year or month) is split by the date the articles were added to PubMed (entry date).'''
 
     pmid_list = []
     api_limitation_string = ''
@@ -1623,17 +1623,45 @@ class CaseReportDownloader():
               day = f'{day:02d}'
               day_string = f'{month_string}/{day}'  # built fresh for every day
               result_amount = self._get_result_amount(self.search_string, year, month, day)
-              pmid_list += self._get_pmid_list(self.search_string, day_string)
               if result_amount > 9999:
-                if api_limitation_string:
-                  api_limitation_string += ", "
-                api_limitation_string += f"{year}.{month}.{day}"
+                # Too many for one query (e.g. January 1st, the date PubMed gives articles dated only by year or month):
+                # the day is split by the date each article was added to PubMed.
+                day_ids, missing = self._get_pmids_by_entry_date(year, month, day, result_amount)
+                pmid_list += day_ids
+                if missing:
+                  if api_limitation_string:
+                    api_limitation_string += ", "
+                  api_limitation_string += f"{year}.{month}.{day} ({missing} not retrieved)"
+              else:
+                pmid_list += self._get_pmid_list(self.search_string, day_string)
     if api_limitation_string:
-      print(f'Due to API limitation, only 10k PMIDs were extracted for the following dates: {api_limitation_string}')
+      print(f'Due to API limitation, some PMIDs could not be extracted for the following dates: {api_limitation_string}')
 
     pmid_list = list(set(pmid_list))
     random.shuffle(pmid_list) # The final PMID list is sorted randomly to avoid using always earlier articles first.
     return pmid_list
+
+  def _get_pmids_by_entry_date(self, year, month, day, expected):
+
+    '''PMIDs of a publication date with more than 10k results, searched month by month (or day by day) of the date they were added to PubMed.
+    Returns the PMIDs and how many of the expected ones were not retrieved.'''
+
+    day_string = f'{year}/{month}/{day}'
+    ids = set()
+    for entry_year in range(int(year) - 5, datetime.now().year + 2):
+      for entry_month in range(1, 13):
+        entry_month_string = f'{entry_year}/{entry_month:02d}'
+        search = f'{self.search_string} AND {entry_month_string}[Date - Entry]'
+        amount = self._get_result_amount(search, year, month, day)
+        if amount == 0:
+          continue
+        if amount <= 9999:
+          ids.update(self._get_pmid_list(search, day_string))
+          continue
+        for entry_day in range(1, calendar.monthrange(entry_year, entry_month)[1] + 1):
+          search = f'{self.search_string} AND {entry_month_string}/{entry_day:02d}[Date - Entry]'
+          ids.update(self._get_pmid_list(search, day_string))   # a single entry day over 10k is not expected
+    return list(ids), max(0, expected - len(ids))
 
   def _get_result_amount(self, search, year, month = None, day = None):
 
