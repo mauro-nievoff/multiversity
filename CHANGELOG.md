@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.8.0
+
+### Added
+- `multiversity.pubmed_cache.PubMedCache`: a cache shared by every backfill run (`BackfillDownloader(..., cache_folder=...)`), so that a run only asks PubMed and PMC for what is new. It keeps the PubMed IDs per year (reused for years at least two years old searched in the last 180 days), one record per PubMed ID with its PMC ID and, for PMC articles, the metadata the download needs (read again after 180 days; IDs without a PMC version too, as they may get one), the licenses (read again after a year), and the open-access list (made again after 30 days). Whether an article is new is decided by each run's previous version, not by the cache. `add_run(folder)` fills it from an earlier run (once per folder); `prune()` keeps one line per ID and drops the metadata of articles whose license is not useful (keeping CC BY, BY-NC, BY-NC-SA, CC0 and the ND licenses).
+
+### Changed
+- `notebooks/backfill_multicare_dataset.ipynb` uses the cache (`CACHE_DRIVE`), fills it from earlier runs (`FILL_CACHE_FROM`) and from its own run when phase 1 ends, and searches 2017-2027 by default (v3.4).
+
 ## 2.7.1
 
 ### Changed
