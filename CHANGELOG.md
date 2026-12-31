@@ -6,7 +6,7 @@
 - `multiversity.pubmed_cache.PubMedCache`: a cache shared by every backfill run (`BackfillDownloader(..., cache_folder=...)`), so that a run only asks PubMed and PMC for what is new. It keeps the PubMed IDs per year (reused for years at least two years old searched in the last 180 days), one record per PubMed ID with its PMC ID and, for PMC articles, the metadata the download needs (read again after 180 days; IDs without a PMC version too, as they may get one), the licenses (read again after a year), and the open-access list (made again after 30 days). Whether an article is new is decided by each run's previous version, not by the cache. `add_run(folder)` fills it from an earlier run (once per folder); `prune()` keeps one line per ID, and metadata only for articles in the open-access list with a license that could be used (CC BY, BY-NC, BY-NC-SA, CC0, BY-ND, BY-NC-ND, BY-SA).
 
 ### Changed
-- `notebooks/backfill_multicare_dataset.ipynb` uses the cache (`CACHE_DRIVE`), fills it from earlier runs (`FILL_CACHE_FROM`) and from its own run when phase 1 ends, and searches 2017-2027 by default (v3.4).
+- `notebooks/backfill_multicare_dataset.ipynb` uses the cache (`CACHE_DRIVE`), fills it from earlier runs (`FILL_CACHE_FROM`) and from its own run when phase 1 ends, and searches 2017-2027 by default; the new version is 4.0.
 
 ## 2.7.1
 
@@ -27,7 +27,7 @@
 - PubMed searches no longer lose articles on dates with more than 10,000 results (January 1st, the date PubMed gives articles dated only by year or month; e.g. 2026/01/01). Such a day is now searched month by month (or day by day) of the date the articles were added to PubMed. Before, only the first 10,000 were kept. This affected every search that reached that limit, including the backfill of 2005-2025.
 
 ### Changed
-- `notebooks/backfill_multicare_dataset.ipynb` builds v3.4 from v3.3 with the case reports of 2026-2027. Its Zenodo step uploads PMC1.zip last and works after a restart.
+- `notebooks/backfill_multicare_dataset.ipynb` builds v4.0 from v3.3 with the case reports of 2026-2027. Its Zenodo step uploads PMC1.zip last and works after a restart.
 - `notebooks/update_multicare_dataset.ipynb` says to use the backfill notebook for searches of a whole year or more: it downloads every article of the years searched before dropping those already in the dataset.
 
 ## 2.6.6
@@ -36,7 +36,7 @@
 - Updates no longer skip the newest articles when the previous version has articles dated in a future year (v3.3 has some from 2027): years after the current one don't count when choosing the first year to search.
 
 ### Changed
-- `notebooks/update_multicare_dataset.ipynb` builds v3.4 from v3.3 (record 25798369), with a new run name. Its Zenodo step can resume a draft (`ZENODO_DRAFT_ID`), sets the storage (`ZENODO_QUOTA_GB`), uploads PMC1.zip last, and works after a restart (summary and files read from Drive).
+- `notebooks/update_multicare_dataset.ipynb` builds v4.0 from v3.3 (record 25798369), with a new run name. Its Zenodo step can resume a draft (`ZENODO_DRAFT_ID`), sets the storage (`ZENODO_QUOTA_GB`), uploads PMC1.zip last, and works after a restart (summary and files read from Drive).
 
 ## 2.6.5
 
