@@ -9,8 +9,9 @@ It keeps, in one folder (e.g. on Google Drive):
 - licenses/: the license of each PMC article, read again after `license_days`.
 - open_access/: the list of PMC's open-access articles, made again after `open_access_days` (articles become open access).
 
-`prune()` drops the metadata of articles whose license is not useful (keeping CC BY, BY-NC, BY-NC-SA, CC0 and the ND
-licenses), while keeping their short line, so that the cache stays small without forgetting what was checked.
+`prune()` keeps the metadata only of articles in the open-access list with a license that could be used: CC BY,
+BY-NC, BY-NC-SA and CC0 (MultiCaRe), BY-ND and BY-NC-ND (for a table of ND articles), and BY-SA. Other articles keep
+only their short line, so that the cache stays small without forgetting what was checked.
 `add_run(folder)` fills the cache from the folder of an earlier run.
 """
 import datetime
@@ -20,7 +21,8 @@ import os
 import shutil
 import time
 
-USEFUL_LICENSES = {'cc by', 'cc by-nc', 'cc by-nc-sa', 'cc0', 'cc by-nd', 'cc by-nc-nd'}
+# Licenses whose articles keep their metadata in prune(), as named by multiversity.backfill._normalize_license
+KEEP_METADATA_LICENSES = {'CC BY', 'CC BY-NC', 'CC BY-NC-SA', 'CC0', 'CC BY-ND', 'CC BY-NC-ND', 'CC BY-SA'}
 
 
 def _today():
@@ -44,17 +46,6 @@ def _read_jsonl(pattern):
             yield json.loads(line)
           except json.JSONDecodeError:
             continue   # a line cut by an interruption
-
-
-def _norm_license(license_):
-  if not license_:
-    return None
-  text = str(license_).strip().lower().replace('_', ' ').replace('-', ' ')
-  text = ' '.join(text.split())
-  for known in sorted(USEFUL_LICENSES, key=len, reverse=True):
-    if text == known.replace('-', ' ') or text.startswith(known.replace('-', ' ') + ' '):
-      return known
-  return text
 
 
 class PubMedCache:
@@ -241,18 +232,43 @@ class PubMedCache:
           + (', and the open-access list.' if counts.get('open_access_list') else '.'))
     return counts
 
+  def _open_access_ids(self):
+    '''The cache's open-access list, or None if it is not complete.'''
+    import gzip
+    folder = os.path.join(self.folder, 'open_access')
+    state_path = os.path.join(folder, 'state.json')
+    if not (os.path.exists(state_path) and json.load(open(state_path)).get('complete')):
+      return None
+    combined = os.path.join(folder, 'all_pmcids.txt.gz')
+    if os.path.exists(combined):
+      with gzip.open(combined, 'rt') as fh:
+        return {line.strip() for line in fh if line.strip()}
+    ids = set()
+    for path in glob.glob(os.path.join(folder, 'pmcids_*.txt')):
+      with open(path) as fh:
+        ids.update(line.strip() for line in fh if line.strip())
+    return ids
+
   def prune(self):
-    '''Rewrites the records with one line per PubMed ID (the latest), without the metadata of articles whose license is
-    known and not useful. Their short line stays, so they are not read again before `recheck_days`.'''
+    '''Rewrites the records with one line per PubMed ID (the latest). Metadata is kept only for articles in the open-access
+    list (when the cache has a complete one) whose license is known and in KEEP_METADATA_LICENSES. The other articles keep
+    their short line, so they are not read again before `recheck_days`; if one is needed later, its record is read again.'''
+    from multiversity.backfill import _normalize_license
     licenses = self.licenses()
+    open_access = self._open_access_ids()
     latest = {}
     for r in _read_jsonl(os.path.join(self.folder, 'records', 'records_*.jsonl')):
       if r['pmid'] not in latest or r.get('checked', '') >= latest[r['pmid']].get('checked', ''):
         latest[r['pmid']] = r
     dropped = 0
     for r in latest.values():
+      if 'metadata' not in r:
+        continue
       pmcid = r.get('pmcid')
-      if pmcid in licenses and _norm_license(licenses[pmcid]) not in USEFUL_LICENSES and 'metadata' in r:
+      not_open = open_access is not None and pmcid not in open_access
+      not_useful = pmcid in licenses and _normalize_license(licenses[pmcid]) not in KEEP_METADATA_LICENSES
+      unknown = open_access is not None and pmcid in open_access and pmcid not in licenses
+      if not_open or not_useful or unknown:
         r.pop('metadata', None)
         r.pop('id_mapping', None)
         dropped += 1
@@ -264,7 +280,7 @@ class PubMedCache:
     for old in old_files:
       if os.path.abspath(old) != os.path.abspath(path):
         os.remove(old)
-    print(f'{len(latest):,} PubMed IDs kept; metadata dropped for {dropped:,} articles with a license that is not useful.')
+    print(f'{len(latest):,} PubMed IDs kept; metadata dropped for {dropped:,} articles (not open access, or a license that is not useful).')
     return {'records': len(latest), 'metadata_dropped': dropped}
 
   def stats(self):

@@ -10,8 +10,8 @@ import multiversity.backfill as bf
 import multiversity.pubmed_cache as pc
 
 YEARS = {2005: ['101', '102', '103'], 2006: ['104', '105', '106', '107', '108']}
-PMC = {'102': 'PMC2', '104': 'PMC_OLD', '106': 'PMC6', '108': 'PMC8'}
-LICENSES = {'PMC2': 'CC BY', 'PMC6': 'CC BY-NC-ND', 'PMC8': 'All rights reserved'}
+PMC = {'102': 'PMC2', '103': 'PMC3', '104': 'PMC_OLD', '106': 'PMC6', '108': 'PMC8'}   # PMC3 is not open access
+LICENSES = {'PMC2': 'https://creativecommons.org/licenses/by/4.0/', 'PMC6': 'CC BY-NC-ND', 'PMC8': 'All rights reserved'}
 
 
 class FakeId(str):
@@ -87,7 +87,7 @@ def test_a_second_run_asks_pubmed_and_pmc_nothing(world):
   licenses = run_until_licenses(second)
   assert calls == {'search': 0, 'efetch': [], 'listing': 0, 'license': []}
   assert statuses(second) == statuses(first)
-  assert licenses == {'PMC2': 'CC BY', 'PMC6': 'CC BY-NC-ND', 'PMC8': 'All rights reserved'}
+  assert licenses == LICENSES
   # the candidates from the cache carry their metadata, as if read from PubMed
   candidate = next(r for r in bf._read_jsonl(os.path.join(second.folder, 'prefetch', 'prefetch_*.jsonl')) if r['pmid'] == '106')
   assert candidate['metadata'] == {'pmcid': 'PMC6', 'year': '2006'} and candidate['id_mapping']['pmcid'] == 'PMC6'
@@ -155,17 +155,18 @@ def test_prune_drops_metadata_of_licenses_that_are_not_useful(world):
   run_until_licenses(make('run1'))
   cache = pc.PubMedCache(str(tmp_path / 'cache'))
   result = cache.prune()
-  assert result == {'records': 8, 'metadata_dropped': 1}        # PMC8 (all rights reserved); PMC6 (ND) keeps it
+  assert result == {'records': 8, 'metadata_dropped': 2}        # PMC8 (all rights reserved) and PMC3 (not open access); PMC6 (ND) keeps it
   assert len(glob.glob(str(tmp_path / 'cache' / 'records' / 'records_*.jsonl'))) == 1
   records = {r['pmid']: r for r in pc._read_jsonl(str(tmp_path / 'cache' / 'records' / 'records_*.jsonl'))}
   assert 'metadata' not in records['108'] and records['108']['pmcid'] == 'PMC8'
-  assert 'metadata' in records['106'] and 'metadata' in records['102']
+  assert 'metadata' not in records['103'] and records['103']['pmcid'] == 'PMC3'
+  assert 'metadata' in records['106'] and 'metadata' in records['102']   # ND, and CC BY written as a URL
   # a pruned record that is a candidate is read again when a run needs it
   calls['efetch'] = []
   d = make('run2')
   d.collect_pmids()
   d.prefetch()
-  assert calls['efetch'] == ['108']
+  assert calls['efetch'] == ['103', '108']
 
 
 def test_a_run_with_its_own_list_keeps_it_when_the_cache_is_added(world):
