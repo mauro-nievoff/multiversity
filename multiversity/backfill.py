@@ -322,8 +322,10 @@ class _ResumableStream:
 
 class BackfillDownloader:
 
+  cache = None   # a PubMedCache when cache_folder is given
+
   def __init__(self, email, api_key, folder, start_year, end_year, previous_pmcids=(), batch_size=200, part_size=1000,
-               license_types=('CC BY', 'CC BY-NC-SA', 'CC BY-NC', 'CC0'), search='case'):
+               license_types=('CC BY', 'CC BY-NC-SA', 'CC BY-NC', 'CC0'), search='case', cache_folder=None):
     """
     email, api_key: NCBI account email and API key.
     folder: where every result and checkpoint is written (a Google Drive folder in Colab).
@@ -331,6 +333,8 @@ class BackfillDownloader:
     previous_pmcids: the article ids (PMCIDs) of the previous version, which are not downloaded again.
     batch_size: PubMed records per request in prefetch() (200 is what NCBI recommends for efetch).
     part_size: lines per JSON-lines file.
+    cache_folder: a folder shared by every run (see multiversity.pubmed_cache), so that PubMed IDs, PubMed records,
+      licenses and the open-access list found by earlier runs are not asked for again. None: no cache.
     """
     self.folder = folder
     self.years = list(range(int(start_year), int(end_year) + 1))
@@ -344,6 +348,10 @@ class BackfillDownloader:
     self._crd_kwargs = dict(email=email, api_key=api_key, main_folder=os.path.join(folder, '_work'), data_split=1,
                             search=search, license_types=list(license_types))
     self.crd = CaseReportDownloader(**self._crd_kwargs)
+    self.cache = None
+    if cache_folder:
+      from multiversity.pubmed_cache import PubMedCache
+      self.cache = PubMedCache(cache_folder)
 
   # ---------- 1. PubMed IDs ----------
 
@@ -358,8 +366,14 @@ class BackfillDownloader:
         path = os.path.join(self.folder, 'pmids', f'{year}.json')
         if os.path.exists(path):
           continue
-        crd.start_year = crd.end_year = str(year)
-        ids = crd._get_pmids()
+        ids = self.cache.year_pmids(year) if self.cache else None
+        if ids is not None:
+          print(f'{year}: PubMed IDs from the cache.')
+        else:
+          crd.start_year = crd.end_year = str(year)
+          ids = crd._get_pmids()
+          if self.cache:
+            self.cache.save_year_pmids(year, ids)
         with open(path + '.tmp', 'w') as fh:
           json.dump(sorted(set(ids), key=int), fh)
         os.replace(path + '.tmp', path)
@@ -391,15 +405,27 @@ class BackfillDownloader:
     if not pending:
       print('Prefetch already complete.')
       return self.prefetch_stats()
-    print(f'Reading {len(pending):,} PubMed records in batches of {self.batch_size} ({len(done):,} already done).')
     writer = _PartWriter(os.path.join(self.folder, 'prefetch'), 'prefetch', 20 * self.part_size)
+    for_cache = []
     try:
+      if self.cache:
+        pending, cached_lines = self.cache.split_prefetch(pending, self.previous_pmcids)
+        for record in cached_lines:
+          writer.write(record)
+        print(f'{len(cached_lines):,} PubMed records taken from the cache.')
+      print(f'Reading {len(pending):,} PubMed records in batches of {self.batch_size} ({len(done):,} already done).')
       for start in tqdm(range(0, len(pending), self.batch_size), unit='batch'):
         batch = pending[start:start + self.batch_size]
         for record in self._fetch_batch(batch):
           writer.write(record)
+          for_cache.append(record)
+        if self.cache and len(for_cache) >= 20 * self.part_size:
+          self.cache.add_prefetch_lines(for_cache)
+          for_cache = []
     finally:
       writer.close()
+      if self.cache and for_cache:
+        self.cache.add_prefetch_lines(for_cache)
     return self.prefetch_stats()
 
   def _fetch_batch(self, pmids):
@@ -442,9 +468,19 @@ class BackfillDownloader:
 
   OPEN_ACCESS_BUCKET = 'https://pmc-oa-opendata.s3.amazonaws.com/'
 
+  def _open_access_folder(self):
+    '''The run's open-access folder, or the cache's (made again when it is older than the cache allows).'''
+    own = os.path.join(self.folder, 'open_access')
+    own_state = os.path.join(own, 'state.json')
+    if not self.cache or (os.path.exists(own_state) and json.load(open(own_state)).get('complete')):
+      return own   # a run that already made its own list keeps using it
+    if getattr(self, '_cached_open_access_folder', None) is None:
+      self._cached_open_access_folder = self.cache.open_access_folder()
+    return self._cached_open_access_folder
+
   def list_open_access(self):
     """List the PMC IDs in the open-access bucket, one page of 1,000 at a time (resumable after each page)."""
-    folder = os.path.join(self.folder, 'open_access')
+    folder = self._open_access_folder()
     state_path = os.path.join(folder, 'state.json')
     state = json.load(open(state_path)) if os.path.exists(state_path) else {'token': None, 'pages': 0, 'complete': False}
     if state['complete']:
@@ -467,6 +503,8 @@ class BackfillDownloader:
         token = re.search(r'<NextContinuationToken>(.*?)</NextContinuationToken>', text)
         state = {'token': token.group(1) if token else None, 'pages': state['pages'] + 1,
                  'complete': '<IsTruncated>true</IsTruncated>' not in text}
+        if state['complete']:
+          state['listed_on'] = time.strftime('%Y-%m-%d')
         with open(state_path + '.tmp', 'w') as fh:
           json.dump(state, fh)
         os.replace(state_path + '.tmp', state_path)
@@ -484,7 +522,7 @@ class BackfillDownloader:
     one compressed file, because Google Drive is slow to open thousands of small files on a new runtime."""
     if getattr(self, '_open_access_cache', None) is not None:
       return self._open_access_cache
-    folder = os.path.join(self.folder, 'open_access')
+    folder = self._open_access_folder()
     combined = os.path.join(folder, 'all_pmcids.txt.gz')
     state_path = os.path.join(folder, 'state.json')
     complete = os.path.exists(state_path) and json.load(open(state_path)).get('complete')
@@ -723,12 +761,19 @@ class BackfillDownloader:
                    if r['status'] == 'candidate' and r['pmid'] not in done and r['pmcid'] in open_access} - set(known))
     print(f'Checking the license of {len(todo):,} articles ({len(known):,} already checked), {workers} at a time.')
     writer = _PartWriter(folder, 'licenses', 20 * self.part_size, sync_seconds=10)  # tiny records: save in batches
+    for_cache = []
     try:
       with cf.ThreadPoolExecutor(max_workers=workers) as executor:
         for record in tqdm(executor.map(self._read_license, todo), total=len(todo), unit='article'):
           writer.write(record)
+          for_cache.append(record)
+          if self.cache and len(for_cache) >= 20 * self.part_size:
+            self.cache.add_licenses(for_cache)
+            for_cache = []
     finally:
       writer.close()
+      if self.cache and for_cache:
+        self.cache.add_licenses(for_cache)
     licenses = self._known_licenses()
     skipped = sum(not self._license_accepted(v) for v in licenses.values())
     print(f'{skipped:,} of {len(licenses):,} checked articles have a license that is not accepted.')
@@ -752,7 +797,9 @@ class BackfillDownloader:
       return {'pmcid': pmcid, 'license': None, 'error': f'{type(e).__name__}: {e}'}
 
   def _known_licenses(self):
-    return {r['pmcid']: r.get('license') for r in _read_jsonl(os.path.join(self.folder, 'licenses', 'licenses_*.jsonl'))}
+    known = self.cache.licenses() if self.cache else {}   # the run's own records come after, so they win
+    known.update({r['pmcid']: r.get('license') for r in _read_jsonl(os.path.join(self.folder, 'licenses', 'licenses_*.jsonl'))})
+    return known
 
   def _license_accepted(self, license_):
     """False only when the license is clearly not accepted; unknown or unusual licenses are downloaded and checked as usual."""
