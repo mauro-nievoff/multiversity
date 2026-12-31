@@ -96,17 +96,27 @@ def test_link_case():
 # ---------- Classes ----------
 
 def test_summarize_frames():
-  assert mv.summarize_frames(['radiology'] * 4 + ['chart'], ['ultrasound', 'ultrasound', 'ct', 'ultrasound', None]) == ('radiology', 'ultrasound', False)
-  assert mv.summarize_frames(['radiology', 'radiology', 'Medical photograph'], ['ct', 'ct', None]) == (None, None, True)
-  assert mv.summarize_frames(['radiology'] * 3, ['pet', 'scintigraphy', 'ct']) == ('radiology', 'nuclear_medicine', False)
-  assert mv.summarize_frames(['endoscopy'] * 5, ['gi_endoscopy'] * 5) == ('endoscopy', None, False)
-  assert mv.summarize_frames(['radiology'] * 2, ['arthroscopy', 'emg']) == ('radiology', None, False)   # only the 6 classes
+  assert mv.summarize_frames(['radiology'] * 4 + ['chart'], ['ultrasound', 'ultrasound', 'ct', 'ultrasound', None]) == ('ok', 'radiology', 'ultrasound')
+  assert mv.summarize_frames(['radiology', 'radiology', 'Medical photograph'], ['ct', 'ct', None]) == ('excluded_medical_photograph', None, None)
+  assert mv.summarize_frames(['chart', 'chart', 'chart', 'radiology'], [None, None, None, 'ct']) == ('excluded_chart', 'chart', None)
+  assert mv.summarize_frames(['radiology'] * 3, ['pet', 'scintigraphy', 'ct']) == ('ok', 'radiology', 'nuclear_medicine')
+  assert mv.summarize_frames(['endoscopy'] * 5, ['gi_endoscopy'] * 5) == ('ok', 'endoscopy', None)
+  assert mv.summarize_frames(['radiology'] * 2, ['arthroscopy', 'emg']) == ('ok', 'radiology', None)   # only the 6 classes
 
 
 def test_pick_sample_frame():
-  assert mv.pick_sample_frame(['radiology'] * 5, 'radiology') == 2
-  assert mv.pick_sample_frame(['radiology', 'radiology', 'chart', 'chart', 'radiology'], 'radiology') == 1
-  assert mv.sample_frame_path('PMC11264432_vid01') == 'sample_video_frames/PMC1/PMC11/PMC11264432_vid01.webp'
+  types = ['radiology'] * 5
+  assert mv.pick_sample_frame(types, ['ultrasound'] * 5, 'radiology', 'ultrasound') == 2
+  # the frame must have the video's radiology class, not only its type
+  assert mv.pick_sample_frame(types, ['ultrasound', 'ultrasound', 'ct', 'ct', 'ultrasound'], 'radiology', 'ultrasound') == 1
+  assert mv.pick_sample_frame(['radiology', 'radiology', 'chart', 'chart', 'radiology'], [None] * 5, 'radiology') == 1
+  assert mv.pick_sample_frame(['endoscopy', 'pathology', 'endoscopy'], [None] * 3, 'endoscopy') in (0, 2)
+
+
+def test_sample_frames_are_in_class_folders():
+  assert mv.sample_frame_path('PMC1_vid01', 'radiology', 'mri') == 'sample_video_frames/radiology/mri/PMC1_vid01.webp'
+  assert mv.sample_frame_path('PMC1_vid01', 'radiology', None) == 'sample_video_frames/radiology/other/PMC1_vid01.webp'
+  assert mv.sample_frame_path('PMC1_vid01', 'endoscopy') == 'sample_video_frames/endoscopy/PMC1_vid01.webp'
 
 
 # ---------- ffmpeg and the whole process ----------
@@ -131,7 +141,7 @@ def test_probe_and_frames(tmp_path):
 def test_process_and_build(tmp_path):
   source_dir = tmp_path / 'bucket'
   source_dir.mkdir()
-  for name in ['a.mp4', 'b.mp4', 'c.mp4', 'd.mp4']:
+  for name in ['a.mp4', 'b.mp4', 'c.mp4', 'd.mp4', 'e.mp4']:
     make_video(str(source_dir / name))
   open(source_dir / 'broken.mp4', 'w').write('not a video')
   folder = tmp_path / 'videos'
@@ -144,6 +154,7 @@ def test_process_and_build(tmp_path):
           {'article_id': 'PMC2', 'status': 'video', 'videos': [video('PMC2_vid01', 'c.mp4', caption='Video 1'),
                                                                {**video('PMC2_vid02', 'x.mp4'), 's3_key': None}]},
           {'article_id': 'PMC3', 'status': 'video', 'videos': [video('PMC3_vid01', 'd.mp4')]},   # not in the release
+          {'article_id': 'PMC5', 'status': 'video', 'videos': [video('PMC5_vid01', 'e.mp4')]},   # a chart video
           {'article_id': 'PMC4', 'status': 'no_video'}]
   with open(vc.scan_path, 'w') as fh:
     fh.write(''.join(json.dumps(r) + '\n' for r in scan))
@@ -158,6 +169,8 @@ def test_process_and_build(tmp_path):
         out[name] = ('Medical photograph', None)   # one frame shows a person
       elif name.startswith('PMC2_vid01'):
         out[name] = ('endoscopy', 'gi_endoscopy')
+      elif name.startswith('PMC5_vid01'):
+        out[name] = ('chart', None) if not name.endswith('_f0.jpg') else ('radiology', 'ct')
       else:
         out[name] = ('radiology', 'ultrasound' if not name.endswith('_f0.jpg') else 'ct')
     return out
@@ -166,10 +179,13 @@ def test_process_and_build(tmp_path):
 
   processed = vc._processed()
   assert {k: r['status'] for k, r in processed.items()} == {
-    'PMC1_vid01': 'ok', 'PMC1_vid02': 'excluded_medical_photograph', 'PMC1_vid03': 'no_frames', 'PMC2_vid01': 'ok', 'PMC3_vid01': 'ok'}
+    'PMC1_vid01': 'ok', 'PMC1_vid02': 'excluded_medical_photograph', 'PMC1_vid03': 'no_frames', 'PMC2_vid01': 'ok', 'PMC3_vid01': 'ok',
+    'PMC5_vid01': 'excluded_chart'}
   assert processed['PMC1_vid01']['radiology_class'] == 'ultrasound' and processed['PMC1_vid01']['width'] == 320
-  assert os.path.exists(folder / 'sample_video_frames' / 'PMC1' / 'PMC1_' / 'PMC1_vid01.webp')
-  assert not os.path.exists(folder / 'sample_video_frames' / 'PMC1' / 'PMC1_' / 'PMC1_vid02.webp')
+  assert processed['PMC1_vid01']['sample_frame'] == 'sample_video_frames/radiology/ultrasound/PMC1_vid01.webp'
+  assert os.path.exists(folder / 'sample_video_frames' / 'radiology' / 'ultrasound' / 'PMC1_vid01.webp')
+  assert os.path.exists(folder / 'sample_video_frames' / 'endoscopy' / 'PMC2_vid01.webp')
+  assert sorted(os.listdir(folder / 'sample_video_frames')) == ['endoscopy', 'radiology']   # nothing for excluded videos
 
   # A second run does nothing more
   vc._classify = lambda paths: pytest.fail('nothing should be classified again')
@@ -177,16 +193,17 @@ def test_process_and_build(tmp_path):
 
   release = tmp_path / 'release'
   release.mkdir()
-  pd.DataFrame({'article_id': ['PMC1', 'PMC2'], 'cases': [
+  pd.DataFrame({'article_id': ['PMC1', 'PMC2', 'PMC5'], 'cases': [
     [{'case_id': 'PMC1_01', 'case_text': 'Echo (Video 1).', 'age': 1, 'gender': 'Male'}],
-    [{'case_id': 'PMC2_01', 'case_text': 'A.', 'age': 1, 'gender': 'Male'}, {'case_id': 'PMC2_02', 'case_text': 'B.', 'age': 2, 'gender': 'Female'}]]}
+    [{'case_id': 'PMC2_01', 'case_text': 'A.', 'age': 1, 'gender': 'Male'}, {'case_id': 'PMC2_02', 'case_text': 'B.', 'age': 2, 'gender': 'Female'}],
+    [{'case_id': 'PMC5_01', 'case_text': 'C.', 'age': 3, 'gender': 'Male'}]]}
   ).to_parquet(release / 'cases.parquet')
-  pd.DataFrame({'article_id': ['PMC1', 'PMC2'], 'article_metadata': [{'license': 'CC BY'}, {'license': 'CC BY-NC'}]}).to_parquet(release / 'metadata.parquet')
+  pd.DataFrame({'article_id': ['PMC1', 'PMC2', 'PMC5'], 'article_metadata': [{'license': 'CC BY'}, {'license': 'CC BY-NC'}, {'license': 'CC BY'}]}).to_parquet(release / 'metadata.parquet')
   out = tmp_path / 'out'
   summary = vc.build(str(out), str(release / 'cases.parquet'), str(release / 'metadata.parquet'))
   df = pd.read_parquet(out / 'videos.parquet')
   assert list(df.columns) == mv.VIDEO_COLUMNS
-  assert list(df['video_id']) == ['PMC1_vid01', 'PMC2_vid01']        # not excluded, broken, outside the release or missing
+  assert list(df['video_id']) == ['PMC1_vid01', 'PMC2_vid01']        # not excluded (photo, chart), broken, outside the release or missing
   first = df.iloc[0]
   assert first['case_id'] == 'PMC1_01' and first['image_type'] == 'radiology' and first['radiology_class'] == 'ultrasound'
   assert first['license'] == 'CC BY' and first['format'] == 'mp4' and first['size_mb'] == 1.0 and first['width'] == 320
@@ -195,3 +212,14 @@ def test_process_and_build(tmp_path):
   with zipfile.ZipFile(out / 'sample_video_frames.zip') as zf:
     assert sorted(zf.namelist()) == sorted(df['sample_frame'])
   assert summary['videos'] == 2 and summary['with_case'] == 1
+
+
+def test_build_moves_frames_saved_by_2_7_0(tmp_path):
+  vc = mv.VideoCollector(str(tmp_path / 'videos'))
+  old = tmp_path / 'videos' / mv._old_sample_frame_path('PMC9_vid01')
+  old.parent.mkdir(parents=True)
+  old.write_bytes(b'RIFF....WEBP')
+  record = {'video_id': 'PMC9_vid01', 'status': 'ok', 'image_type': 'radiology', 'radiology_class': 'ct'}   # no sample_frame in 2.7.0
+  assert vc._sample_frame(record) == 'sample_video_frames/radiology/ct/PMC9_vid01.webp'
+  assert (tmp_path / 'videos' / 'sample_video_frames' / 'radiology' / 'ct' / 'PMC9_vid01.webp').exists() and not old.exists()
+  assert vc._sample_frame({**record, 'video_id': 'PMC9_vid02'}) is None   # no frame at all: left out
