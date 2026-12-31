@@ -27,7 +27,7 @@
 - PubMed searches no longer lose articles on dates with more than 10,000 results (January 1st, the date PubMed gives articles dated only by year or month; e.g. 2026/01/01). Such a day is now searched month by month (or day by day) of the date the articles were added to PubMed. Before, only the first 10,000 were kept. This affected every search that reached that limit, including the backfill of 2005-2025.
 
 ### Changed
-- `notebooks/backfill_multicare_dataset.ipynb` builds v4.0 from v3.3 with the case reports of 2026-2027. Its Zenodo step uploads PMC1.zip last and works after a restart.
+- `notebooks/backfill_multicare_dataset.ipynb` builds v3.4 from v3.3 with the case reports of 2026-2027. Its Zenodo step uploads PMC1.zip last and works after a restart.
 - `notebooks/update_multicare_dataset.ipynb` says to use the backfill notebook for searches of a whole year or more: it downloads every article of the years searched before dropping those already in the dataset.
 
 ## 2.6.6
@@ -36,7 +36,7 @@
 - Updates no longer skip the newest articles when the previous version has articles dated in a future year (v3.3 has some from 2027): years after the current one don't count when choosing the first year to search.
 
 ### Changed
-- `notebooks/update_multicare_dataset.ipynb` builds v4.0 from v3.3 (record 25798369), with a new run name. Its Zenodo step can resume a draft (`ZENODO_DRAFT_ID`), sets the storage (`ZENODO_QUOTA_GB`), uploads PMC1.zip last, and works after a restart (summary and files read from Drive).
+- `notebooks/update_multicare_dataset.ipynb` builds v3.4 from v3.3 (record 25798369), with a new run name. Its Zenodo step can resume a draft (`ZENODO_DRAFT_ID`), sets the storage (`ZENODO_QUOTA_GB`), uploads PMC1.zip last, and works after a restart (summary and files read from Drive).
 
 ## 2.6.5
 
