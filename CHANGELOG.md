@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.1
+
+### Changed
+- Videos: sample frames are kept in one folder per class (`sample_video_frames/endoscopy/`...; radiology in one folder per radiology class, `sample_video_frames/radiology/ultrasound/`..., `radiology/other/` when there is none), so they can be browsed by class. Frames saved by 2.7.0 are moved there by `build`.
+- Videos: the sample frame always has the video's type and, for radiology, its radiology class.
+- Videos whose type is chart are left out, like those with a medical photograph.
+
 ## 2.7.0
 
 ### Added

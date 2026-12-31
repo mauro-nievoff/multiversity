@@ -3,7 +3,8 @@
 Each video gets its link in PMC's open-access bucket, the case it belongs to (cited in that case's text, or the only case
 of its article), its caption, format, size, duration and resolution, class labels from frames classified with the
 MultiCaRe classifier, and one sample frame. Videos with any frame classified as a medical photograph are left out,
-because they may show the patient's face. The videos are not published, only their links; to get the frames, ffmpeg
+because they may show the patient's face, and so are videos whose frames are mostly charts. The sample frames are kept
+in one folder per class (radiology: one per radiology class), so that they can be browsed by class. The videos are not published, only their links; to get the frames, ffmpeg
 reads them from the URL without downloading the whole file (a video is downloaded only when that fails).
 
 Every step saves its progress in `folder` (e.g. on Google Drive) and resumes where it stopped:
@@ -40,7 +41,8 @@ SAMPLE_FRAMES = 'sample_video_frames'
 RADIOLOGY_CLASS = {'ct': 'ct', 'mri': 'mri', 'x_ray': 'x_ray', 'ultrasound': 'ultrasound', 'tractography': 'tractography',
                    'pet': 'nuclear_medicine', 'spect': 'nuclear_medicine', 'scintigraphy': 'nuclear_medicine',
                    'nuclear_medicine': 'nuclear_medicine'}
-EXCLUDED_TYPE = 'medical_photograph'   # may show the patient's face
+EXCLUDED_TYPE = 'medical_photograph'   # in any frame: may show the patient's face
+EXCLUDED_MAJORITY = {'chart'}           # as the video's type: not images of the patient
 
 VIDEO_COLUMNS = ['video_id', 'article_id', 'case_id', 'file_name', 'video_link', 'article_link', 'caption', 'image_type',
                  'radiology_class', 'format', 'size_mb', 'duration_s', 'width', 'height', 'license', 'sample_frame']
@@ -183,26 +185,41 @@ def _majority(values):
 
 
 def summarize_frames(frame_types, frame_subtypes):
-  '''(image_type, radiology_class, excluded) for a video, from the classes of its frames. A video is excluded if any frame
-  is a medical photograph. The radiology class is the most common class among its radiology frames.'''
+  '''(status, image_type, radiology_class) of a video, from the classes of its frames. status is 'ok',
+  'excluded_medical_photograph' (any frame is a medical photograph) or 'excluded_chart' (the video's type is chart).
+  The type is the most common type of the frames; the radiology class, the most common class among its radiology frames.'''
   types = [_norm(t) for t in frame_types]
   if EXCLUDED_TYPE in types:
-    return None, None, True
+    return 'excluded_medical_photograph', None, None
   image_type = _majority(types)
+  if image_type in EXCLUDED_MAJORITY:
+    return f'excluded_{image_type}', image_type, None
   radiology_class = None
   if image_type == 'radiology':
     radiology_class = _majority([RADIOLOGY_CLASS.get(_norm(s)) for t, s in zip(types, frame_subtypes) if t == 'radiology'])
-  return image_type, radiology_class, False
+  return 'ok', image_type, radiology_class
 
 
-def pick_sample_frame(frame_types, image_type):
-  '''Index of the frame closest to the middle of the video among those of the video's type.'''
-  candidates = [i for i, t in enumerate(frame_types) if _norm(t) == image_type] or list(range(len(frame_types)))
+def pick_sample_frame(frame_types, frame_subtypes, image_type, radiology_class=None):
+  '''Index of the sample frame: one of the classified frames, with the video's type (and radiology class), the one
+  closest to the middle of the video.'''
+  candidates = [i for i, t in enumerate(frame_types) if _norm(t) == image_type
+                and (radiology_class is None or RADIOLOGY_CLASS.get(_norm(frame_subtypes[i])) == radiology_class)]
+  if not candidates:
+    return None
   middle = (len(frame_types) - 1) / 2
-  return min(candidates, key=lambda i: (abs(i - middle), i)) if candidates else None
+  return min(candidates, key=lambda i: (abs(i - middle), i))
 
 
-def sample_frame_path(video_id):
+def sample_frame_path(video_id, image_type, radiology_class=None):
+  '''One folder per type; radiology has one folder per radiology class ('other' if it has none).'''
+  if image_type == 'radiology':
+    return f'{SAMPLE_FRAMES}/radiology/{radiology_class or "other"}/{video_id}.webp'
+  return f'{SAMPLE_FRAMES}/{image_type}/{video_id}.webp'
+
+
+def _old_sample_frame_path(video_id):
+  '''Where 2.7.0 saved sample frames (nested by id), to move them to the class folders.'''
   return f'{SAMPLE_FRAMES}/{video_id[:4]}/{video_id[:5]}/{video_id}.webp'
 
 
@@ -442,20 +459,20 @@ class VideoCollector:
           record['status'] = 'no_frames'
         else:
           types = [predictions[f][0] for f in frames]
-          image_type, radiology_class, excluded = summarize_frames(types, [predictions[f][1] for f in frames])
-          record.update({'frame_types': [_norm(t) for t in types], 'image_type': image_type, 'radiology_class': radiology_class})
-          if excluded:
-            record['status'] = 'excluded_medical_photograph'
-          else:
-            chosen = frames[pick_sample_frame(types, image_type)]
-            target = os.path.join(self.folder, sample_frame_path(info['video_id']))
+          subtypes = [predictions[f][1] for f in frames]
+          status, image_type, radiology_class = summarize_frames(types, subtypes)
+          record.update({'frame_types': [_norm(t) for t in types], 'frame_subtypes': [_norm(t) for t in subtypes],
+                         'image_type': image_type, 'radiology_class': radiology_class, 'status': status})
+          if status == 'ok':
+            chosen = frames[pick_sample_frame(types, subtypes, image_type, radiology_class)]
+            record['sample_frame'] = sample_frame_path(info['video_id'], image_type, radiology_class)
+            target = os.path.join(self.folder, record['sample_frame'])
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with Image.open(os.path.join(work_dir, chosen)) as img:
               img = img.convert('RGB')
               img.thumbnail((1280, 1280))
               img.save(target + '.tmp', 'WEBP', quality=80)
             os.replace(target + '.tmp', target)
-            record['status'] = 'ok'
         lines.append(record)
       with open(self.processed_path, 'a') as fh:
         fh.write(''.join(json.dumps(r) + '\n' for r in lines))
@@ -474,6 +491,18 @@ class VideoCollector:
 
   # --- 3. Release files ---
 
+  def _sample_frame(self, record):
+    '''Path of a processed video's sample frame. Frames saved by 2.7.0 (nested by id) are moved to their class folder.'''
+    path = record.get('sample_frame') or sample_frame_path(record['video_id'], record['image_type'], record.get('radiology_class'))
+    target = os.path.join(self.folder, path)
+    if not os.path.exists(target):
+      old = os.path.join(self.folder, _old_sample_frame_path(record['video_id']))
+      if not os.path.exists(old):
+        return None
+      os.makedirs(os.path.dirname(target), exist_ok=True)
+      shutil.move(old, target)
+    return path
+
   def build(self, output_dir, cases_parquet, metadata_parquet):
     '''Writes videos.parquet and sample_video_frames.zip to output_dir, for the articles of the release (cases_parquet
     and metadata_parquet are the release's files). Returns a summary.'''
@@ -487,7 +516,10 @@ class VideoCollector:
     for v in self._videos():
       article = v['video_id'].rsplit('_vid', 1)[0]
       record = processed.get(v['video_id'])
-      if article not in cases or not record or record['status'] != 'ok':
+      if article not in cases or not record or record['status'] != 'ok' or record['image_type'] in EXCLUDED_MAJORITY:
+        continue
+      frame = self._sample_frame(record)
+      if frame is None:
         continue
       name = os.path.basename(v['href'])
       rows.append({'video_id': v['video_id'], 'article_id': article, 'case_id': link_case(v, cases[article]), 'file_name': name,
@@ -496,7 +528,7 @@ class VideoCollector:
                    'format': os.path.splitext(name)[1].lower().lstrip('.'),
                    'size_mb': round(v['size_bytes'] / 1e6, 2) if v.get('size_bytes') else None,
                    'duration_s': record.get('duration_s'), 'width': record.get('width'), 'height': record.get('height'),
-                   'license': licenses.get(article), 'sample_frame': sample_frame_path(v['video_id'])})
+                   'license': licenses.get(article), 'sample_frame': frame})
     df = pd.DataFrame(rows, columns=VIDEO_COLUMNS)
     os.makedirs(output_dir, exist_ok=True)
     df.to_parquet(os.path.join(output_dir, 'videos.parquet'), index=False)
