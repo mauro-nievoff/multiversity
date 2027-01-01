@@ -491,6 +491,27 @@ class VideoCollector:
 
   # --- 3. Release files ---
 
+  def _zip_frames(self, paths, zip_path, workers=32):
+    '''Zips the sample frames. They are copied in parallel to a local folder, zipped there and the zip is copied in one
+    go: reading thousands of small files one by one from Google Drive, or writing a zip on it, is very slow.'''
+    from tqdm.auto import tqdm
+    local_dir = tempfile.mkdtemp(prefix='video_frames_')
+    try:
+      def copy(path):
+        target = os.path.join(local_dir, path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(os.path.join(self.folder, path), target)
+      with ThreadPoolExecutor(workers) as pool:
+        list(tqdm(pool.map(copy, paths), total=len(paths), desc='Copying sample frames', unit='frame'))
+      local_zip = os.path.join(local_dir, 'frames.zip')
+      with zipfile.ZipFile(local_zip, 'w', zipfile.ZIP_STORED) as zf:   # webp is already compressed
+        for path in paths:
+          zf.write(os.path.join(local_dir, path), path)
+      shutil.copyfile(local_zip, zip_path + '.tmp')
+      os.replace(zip_path + '.tmp', zip_path)
+    finally:
+      shutil.rmtree(local_dir, ignore_errors=True)
+
   def _sample_frame(self, record):
     '''Path of a processed video's sample frame. Frames saved by 2.7.0 (nested by id) are moved to their class folder.'''
     path = record.get('sample_frame') or sample_frame_path(record['video_id'], record['image_type'], record.get('radiology_class'))
@@ -533,10 +554,7 @@ class VideoCollector:
     os.makedirs(output_dir, exist_ok=True)
     df.to_parquet(os.path.join(output_dir, 'videos.parquet'), index=False)
     zip_path = os.path.join(output_dir, f'{SAMPLE_FRAMES}.zip')
-    with zipfile.ZipFile(zip_path + '.tmp', 'w', zipfile.ZIP_STORED) as zf:   # webp is already compressed
-      for path in df['sample_frame']:
-        zf.write(os.path.join(self.folder, path), path)
-    os.replace(zip_path + '.tmp', zip_path)
+    self._zip_frames(list(df['sample_frame']), zip_path)
     summary = {'videos': len(df), 'with_case': int(df['case_id'].notna().sum()), 'articles': int(df['article_id'].nunique()),
                'image_type': dict(Counter(df['image_type'])), 'radiology_class': dict(Counter(df['radiology_class'].dropna())),
                'zip_mb': round(os.path.getsize(zip_path) / 1e6, 1)}
