@@ -5,6 +5,7 @@
 ### Fixed
 - `PubMedCache.add_run` copies an earlier run's open-access list as one combined file, not as its thousands of page files (Drive copies those very slowly), and marks it complete only at the end.
 - A half-copied open-access list (marked complete, with pages missing and no combined file) is never used: the cache sets it aside, and the next run makes or copies a whole one.
+- `VideoCollector.build` copies the sample frames to a local folder in parallel and zips them there, then copies the zip to the output folder in one go. Before, it read each frame from Google Drive one by one and wrote the zip on Drive: about 0.8 frames per second, some 6 hours for 18,000 frames.
 
 ## 2.8.0
 
