@@ -19,10 +19,46 @@ import glob
 import json
 import os
 import shutil
+import tempfile
 import time
 
 # Licenses whose articles keep their metadata in prune(), as named by multiversity.backfill._normalize_license
 KEEP_METADATA_LICENSES = {'CC BY', 'CC BY-NC', 'CC BY-NC-SA', 'CC0', 'CC BY-ND', 'CC BY-NC-ND', 'CC BY-SA'}
+
+
+def _list_is_complete(folder):
+  '''True if an open-access list folder holds a whole list: marked complete, and with its combined file or every page.
+  A half-copied folder (state.json copied, pages missing) is not complete.'''
+  state_path = os.path.join(folder, 'state.json')
+  if not os.path.exists(state_path):
+    return False
+  try:
+    state = json.load(open(state_path))
+  except ValueError:
+    return False
+  if not state.get('complete'):
+    return False
+  if os.path.exists(os.path.join(folder, 'all_pmcids.txt.gz')):
+    return True
+  return len(glob.glob(os.path.join(folder, 'pmcids_*.txt'))) >= int(state.get('pages') or 0)
+
+
+def _read_list(folder):
+  '''The PMC IDs of an open-access list folder (its combined file, or its pages read in parallel).'''
+  import gzip
+  from concurrent.futures import ThreadPoolExecutor
+  combined = os.path.join(folder, 'all_pmcids.txt.gz')
+  if os.path.exists(combined):
+    with gzip.open(combined, 'rt') as fh:
+      return {line.strip() for line in fh if line.strip()}
+  def read(path):
+    with open(path) as fh:
+      return [line.strip() for line in fh if line.strip()]
+  ids = set()
+  with ThreadPoolExecutor(32) as pool:   # Drive opens many small files faster in parallel
+    for chunk in pool.map(read, sorted(glob.glob(os.path.join(folder, 'pmcids_*.txt')))):
+      ids.update(chunk)
+  return ids
 
 
 def _today():
@@ -176,7 +212,9 @@ class PubMedCache:
     state_path = os.path.join(folder, 'state.json')
     if os.path.exists(state_path):
       state = json.load(open(state_path))
-      if state.get('complete') and _age_days(state.get('listed_on')) > self.open_access_days:
+      half_copied = state.get('complete') and not _list_is_complete(folder)
+      too_old = state.get('complete') and _age_days(state.get('listed_on')) > self.open_access_days
+      if half_copied or too_old:
         old = folder + '_previous'
         shutil.rmtree(old, ignore_errors=True)
         os.replace(folder, old)
@@ -216,15 +254,25 @@ class PubMedCache:
       self.add_licenses(lines, checked=file_date(path))
       counts['licenses'] += sum(not l.get('error') for l in lines)
     source_oa, target_oa = os.path.join(run_folder, 'open_access'), os.path.join(self.folder, 'open_access')
-    source_state = os.path.join(source_oa, 'state.json')
-    if os.path.exists(source_state) and not os.path.exists(os.path.join(target_oa, 'state.json')):
-      state = json.load(open(source_state))
-      if state.get('complete'):
-        shutil.copytree(source_oa, target_oa, dirs_exist_ok=True)
-        state['listed_on'] = state.get('listed_on') or file_date(source_state)
-        with open(os.path.join(target_oa, 'state.json'), 'w') as fh:
-          json.dump(state, fh)
-        counts['open_access_list'] = True
+    if _list_is_complete(source_oa) and not _list_is_complete(target_oa):
+      # Only one combined file is copied (not thousands of page files, which Drive copies very slowly), and the list is
+      # marked complete last, so that an interrupted copy is never taken for a whole list.
+      import gzip
+      state = json.load(open(os.path.join(source_oa, 'state.json')))
+      ids = _read_list(source_oa)
+      shutil.rmtree(target_oa, ignore_errors=True)
+      os.makedirs(target_oa)
+      local = os.path.join(tempfile.gettempdir(), f'all_pmcids_{os.getpid()}.txt.gz')
+      with gzip.open(local, 'wt') as fh:
+        fh.write('\n'.join(sorted(ids)))
+      shutil.copyfile(local, os.path.join(target_oa, 'all_pmcids.txt.gz.tmp'))
+      os.replace(os.path.join(target_oa, 'all_pmcids.txt.gz.tmp'), os.path.join(target_oa, 'all_pmcids.txt.gz'))
+      os.remove(local)
+      state['listed_on'] = state.get('listed_on') or file_date(os.path.join(source_oa, 'state.json'))
+      with open(os.path.join(target_oa, 'state.json.tmp'), 'w') as fh:
+        json.dump(state, fh)
+      os.replace(os.path.join(target_oa, 'state.json.tmp'), os.path.join(target_oa, 'state.json'))
+      counts['open_access_list'] = True
     with open(registry_path + '.tmp', 'w') as fh:
       json.dump(sorted(set(registry) | {key}), fh)
     os.replace(registry_path + '.tmp', registry_path)
@@ -234,20 +282,8 @@ class PubMedCache:
 
   def _open_access_ids(self):
     '''The cache's open-access list, or None if it is not complete.'''
-    import gzip
     folder = os.path.join(self.folder, 'open_access')
-    state_path = os.path.join(folder, 'state.json')
-    if not (os.path.exists(state_path) and json.load(open(state_path)).get('complete')):
-      return None
-    combined = os.path.join(folder, 'all_pmcids.txt.gz')
-    if os.path.exists(combined):
-      with gzip.open(combined, 'rt') as fh:
-        return {line.strip() for line in fh if line.strip()}
-    ids = set()
-    for path in glob.glob(os.path.join(folder, 'pmcids_*.txt')):
-      with open(path) as fh:
-        ids.update(line.strip() for line in fh if line.strip())
-    return ids
+    return _read_list(folder) if _list_is_complete(folder) else None
 
   def prune(self):
     '''Rewrites the records with one line per PubMed ID (the latest). Metadata is kept only for articles in the open-access

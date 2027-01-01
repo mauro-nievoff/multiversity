@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.1
+
+### Fixed
+- `PubMedCache.add_run` copies an earlier run's open-access list as one combined file, not as its thousands of page files (Drive copies those very slowly), and marks it complete only at the end.
+- A half-copied open-access list (marked complete, with pages missing and no combined file) is never used: the cache sets it aside, and the next run makes or copies a whole one.
+
 ## 2.8.0
 
 ### Added

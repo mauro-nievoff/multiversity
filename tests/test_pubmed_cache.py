@@ -187,3 +187,45 @@ def test_a_run_is_added_to_the_cache_only_once(world):
   files = len(glob.glob(str(tmp_path / 'cache' / 'records' / '*.jsonl')))
   assert cache.add_run(str(tmp_path / 'old'))['skipped'] and len(glob.glob(str(tmp_path / 'cache' / 'records' / '*.jsonl'))) == files
   assert cache.add_run(str(tmp_path / 'missing'))['skipped']
+
+
+def test_add_run_copies_one_combined_file_not_the_pages(world):
+  make, calls, tmp_path = world
+  run_until_licenses(make('old', cache=False))
+  source = tmp_path / 'old' / 'open_access'
+  if (source / 'all_pmcids.txt.gz').exists():
+    (source / 'all_pmcids.txt.gz').unlink()   # only the page files, as a run keeps them before its first full read
+  for k in range(3):
+    (source / f'pmcids_9{k:05d}.txt').write_text(f'PMC{900 + k}\n')
+  cache = pc.PubMedCache(str(tmp_path / 'cache'))
+  cache.add_run(str(tmp_path / 'old'))
+  target = tmp_path / 'cache' / 'open_access'
+  assert sorted(os.listdir(target)) == ['all_pmcids.txt.gz', 'state.json']
+  assert {'PMC2', 'PMC6', 'PMC8', 'PMC900', 'PMC902'} <= cache._open_access_ids()
+
+
+def test_a_half_copied_list_is_never_used(world):
+  make, calls, tmp_path = world
+  target = tmp_path / 'cache' / 'open_access'
+  target.mkdir(parents=True)
+  (target / 'state.json').write_text(json.dumps({'complete': True, 'pages': 5, 'listed_on': datetime.date.today().isoformat()}))
+  (target / 'pmcids_000000.txt').write_text('PMC2\n')   # 1 of 5 pages, no combined file
+  cache = pc.PubMedCache(str(tmp_path / 'cache'))
+  assert cache._open_access_ids() is None
+  folder = cache.open_access_folder()   # set aside, so a run makes or copies a whole one
+  assert os.listdir(folder) == [] and os.path.exists(str(target) + '_previous')
+  calls['listing'] = 0
+  d = make('run1')
+  assert d.list_open_access() == {'PMC2', 'PMC6', 'PMC8'} and calls['listing'] == 1
+
+
+def test_a_whole_list_without_the_combined_file_is_kept(world):
+  make, calls, tmp_path = world
+  target = tmp_path / 'cache' / 'open_access'
+  target.mkdir(parents=True)
+  (target / 'state.json').write_text(json.dumps({'complete': True, 'pages': 2, 'listed_on': datetime.date.today().isoformat()}))
+  (target / 'pmcids_000000.txt').write_text('PMC2\n')
+  (target / 'pmcids_000001.txt').write_text('PMC6\n')
+  cache = pc.PubMedCache(str(tmp_path / 'cache'))
+  assert cache._open_access_ids() == {'PMC2', 'PMC6'}
+  assert cache.open_access_folder() == str(target)
